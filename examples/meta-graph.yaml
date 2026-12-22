@@ -1,0 +1,26 @@
+# Meta Graph: a system user token, page tokens derived from it, a proof in the query and flat IDs.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  graph:
+    origin: https://graph.facebook.example.com
+    auth:
+      - module: meta_graph
+        token: file://meta#token
+        appSecret: file://meta#appSecret
+        appId: "1000"
+        # An ID does not say what it is. Posel asks Graph before each of these calls.
+        objectTypes: {hide-comment: comment, delete-comment: comment, reply: comment}
+    body: {module: json}
+grants:
+  list-comments: {principal: web, upstream: graph, method: GET, path: "/v23.0/{id}/comments", query: {fields: {in: ["id,message,from"]}, after: {optional: true}}, subjects: ["2001", "2002"]}
+  pages: {principal: web, upstream: graph, method: GET, path: "/v23.0/{user}/accounts", params: {user: {in: [me]}}, query: {fields: {}}}
+  hide-comment: {principal: web, upstream: graph, method: POST, path: "/v23.0/{id}", fields: {is_hidden: {in: [true, false]}}, subjects: ["2001"]}
+  reply: {principal: web, upstream: graph, method: POST, path: "/v23.0/{id}/comments", fields: {message: {maxLength: 2000}}, subjects: ["2001"]}
+  delete-comment: {principal: web, upstream: graph, method: DELETE, path: "/v23.0/{id}", subjects: ["2001"]}
+  # Listed nowhere above, so the module refuses it.
+  forgotten: {principal: web, upstream: graph, method: POST, path: "/v23.0/{id}/likes", subjects: ["2001"]}
+  subscriptions: {principal: web, upstream: graph, method: GET, path: "/v23.0/{app}/subscriptions", params: {app: {in: ["1000"]}}, subjects: [app]}

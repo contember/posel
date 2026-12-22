@@ -1,0 +1,14 @@
+# An API with a long-lived refresh token that is traded for hourly access tokens.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  market:
+    origin: https://market.example.com
+    auth: [{module: oauth2_refresh, url: https://market.example.com/v1/user/token, refreshToken: "file://market"}]
+    body: {module: json}
+grants:
+  reviews: {principal: web, upstream: market, method: GET, path: /v1/reviews, query: {offset: {pattern: '\d+', optional: true}}}
+  react: {principal: web, upstream: market, method: PUT, path: "/v1/reviews/{id}/reaction", fields: {text: {maxLength: 2000}}}

@@ -1,0 +1,25 @@
+# Google mailboxes and business profiles that people connect at run time. The application stores a sealed credential for each.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  connect:
+    hosts: [google-connect.posel.example.com]
+    endpoint: {module: oauth2_connect, tokenUrl: https://oauth2.googleapis.example.com/token, revokeUrl: https://oauth2.googleapis.example.com/revoke, clientId: client-1, clientSecret: "file://google#secret", purpose: support, sealKeys: ["file://seal"]}
+    body: {module: json}
+  gmail:
+    origin: https://gmail.googleapis.example.com
+    auth: [{module: oauth2_sealed, tokenUrl: https://oauth2.googleapis.example.com/token, clientId: client-1, clientSecret: "file://google#secret", purpose: support, sealKeys: ["file://seal"]}]
+  reviews:
+    origin: https://mybusiness.googleapis.example.com
+    auth: [{module: oauth2_sealed, tokenUrl: https://oauth2.googleapis.example.com/token, clientId: client-1, clientSecret: "file://google#secret", purpose: support, sealKeys: ["file://seal"]}]
+    body: {module: json}
+grants:
+  connect: {principal: web, upstream: connect, method: POST, path: /, fields: {code: {}, redirectUri: {in: ["https://app.example.com/callback"]}, codeVerifier: {}}, subjects: [info@example.com, sales@example.com]}
+  disconnect: {principal: web, upstream: connect, method: DELETE, path: /, subjects: [info@example.com, sales@example.com]}
+  read-mail: {principal: web, upstream: gmail, method: GET, path: "/gmail/v1/users/{user}/messages/{id}", params: {user: {in: [me]}}, subjects: [info@example.com, sales@example.com]}
+  # The recipients are inside a MIME message that Posel does not read.
+  send-mail: {principal: web, upstream: gmail, method: POST, path: "/upload/gmail/v1/users/{user}/messages/send", params: {user: {in: [me]}}, query: {uploadType: {in: [media]}}, uncheckedBody: true, subjects: [info@example.com]}
+  reply-to-review: {principal: web, upstream: reviews, method: PUT, path: "/v4/accounts/{account}/locations/{location}/reviews/{review}/reply", params: {account: {in: ["11"]}, location: {in: ["22", "33"]}}, fields: {comment: {maxLength: 4000}}, subjects: [info@example.com]}

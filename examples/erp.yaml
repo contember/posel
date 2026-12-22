@@ -1,0 +1,15 @@
+# An ERP on a port of its own with a token header, large binary answers and unusual status codes.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  erp:
+    origin: https://erp.example.com:8443
+    answerTimeout: 1m
+    auth: [{module: header, name: token, value: "file://erp"}]
+    body: {module: json}
+grants:
+  read: {principal: web, upstream: erp, method: GET, path: "/api/{entity}", params: {entity: {in: [items, stock, documents]}}, query: {shop: {in: ["7"]}, since: {optional: true}}}
+  order: {principal: web, upstream: erp, method: POST, path: /api/orders, fields: {shop: {in: [7]}, "lines[].sku": {}, "lines[].quantity": {max: 1000, min: 1}}}

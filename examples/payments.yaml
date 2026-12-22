@@ -1,0 +1,14 @@
+# A payment gateway with a bearer key and idempotency keys.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  gateway:
+    origin: https://pay.example.com
+    auth: [{module: bearer, token: "file://pay"}]
+    body: {module: json}
+grants:
+  create: {principal: web, upstream: gateway, method: POST, path: /payments, fields: {amount: {max: 1000000, min: 1}, currency: {in: [CZK]}, reference: {}}}
+  refund: {principal: web, upstream: gateway, method: POST, path: "/payments/{id}/refunds", fields: {amount: {max: 100000, min: 1}}}

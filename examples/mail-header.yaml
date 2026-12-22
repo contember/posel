@@ -1,0 +1,14 @@
+# A mail API with its key in a header of its own.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  mail:
+    origin: https://mail.example.com
+    auth: [{module: header, name: X-Server-Token, value: "file://mail"}]
+    body: {module: json}
+grants:
+  send: {principal: web, upstream: mail, method: POST, path: /email, fields: {From: {in: [info@example.com]}, To: {}, Subject: {}, HtmlBody: {}, MessageStream: {in: [outbound]}}}
+  suppressions: {principal: web, upstream: mail, method: GET, path: "/message-streams/{stream}/suppressions/dump"}

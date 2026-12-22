@@ -1,0 +1,13 @@
+# A voice agent API with its key in a header; it answers with XML.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  voice:
+    origin: https://voice.example.com
+    auth: [{module: header, name: xi-api-key, value: "file://voice"}]
+    body: {module: json}
+grants:
+  register: {principal: web, upstream: voice, method: POST, path: /v1/convai/register-call, fields: {agent_id: {in: [agent-1]}, from_number: {}, to_number: {}, conversation_initiation_client_data.**: {}}}

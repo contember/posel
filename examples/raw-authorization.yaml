@@ -1,0 +1,17 @@
+# An API that takes the bare key as the whole Authorization header, and file uploads.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  tickets:
+    origin: https://tickets.example.com
+    auth: [{module: header, name: Authorization, value: "file://tickets"}]
+    body: {module: json}
+grants:
+  read: {principal: web, upstream: tickets, method: GET, path: "/v2/tickets/{id}"}
+  # Only these fields may change; which ones a PATCH changes is in the body alone.
+  update: {principal: web, upstream: tickets, method: PATCH, path: "/v2/tickets/{id}", fields: {state: {in: [1, 2, 3], optional: true}, note: {optional: true}}}
+  # A multipart body is not inspected. The grant says so.
+  upload: {principal: web, upstream: tickets, method: POST, path: /v2/files, uncheckedBody: true}

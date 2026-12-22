@@ -1,0 +1,31 @@
+# Twilio: calls are controlled with an API key, and browsers get short tokens signed with the same key.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  calls:
+    origin: https://api.twilio.example.com
+    auth: [{module: basic, username: SK00000000000000000000000000000000, password: "file://twilio"}]
+    body: {module: form}
+  browser-tokens:
+    hosts: [voice-tokens.posel.example.com]
+    endpoint:
+      module: twilio_voice_token
+      accountSid: AC00000000000000000000000000000000
+      keySid: SK00000000000000000000000000000000
+      keySecret: file://twilio
+      applicationSid: AP00000000000000000000000000000000
+      region: ie1
+      lifetime: 10m
+    body: {module: json}
+grants:
+  transfer:
+    principal: web
+    upstream: calls
+    method: POST
+    path: /2010-04-01/Accounts/{account}/Calls/{call}
+    params: {account: {in: [AC00000000000000000000000000000000]}, call: {pattern: 'CA[0-9a-f]{32}\.json'}}
+    fields: {Url: {pattern: 'https://app\.example\.com/voice/[a-z-]+'}, Method: {in: [POST]}}
+  browser-token: {principal: web, upstream: browser-tokens, method: POST, path: /, fields: {identity: {pattern: 'agent-[0-9]+'}, direction: {in: [incoming, outgoing]}}}

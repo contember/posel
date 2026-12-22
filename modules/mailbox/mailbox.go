@@ -161,7 +161,10 @@ func (c *Connect) Serve(w http.ResponseWriter, r *http.Request, d *core.Decision
 		return core.FailBeforeSend("internal")
 	}
 	doc, err := token.FetchJSON(r.Context(), c.app, req)
-	if err != nil {
+	if f := (*core.Failure)(nil); errors.As(err, &f) && f.Reason != "token-refused" {
+		// Here the exchange is the operation itself, and a code works once.
+		return core.FailAfterSend(f.Reason)
+	} else if err != nil {
 		return err
 	}
 	var refresh, idToken, scope string

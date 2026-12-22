@@ -1,0 +1,18 @@
+# Sign-in with OpenID Connect: Posel adds the client secret, the application gets the tokens it asked for.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  sign-in:
+    origin: https://login.example.com
+    auth: [{module: basic, username: client-7, password: "file://sign-in"}]
+    body: {module: form}
+grants:
+  exchange:
+    principal: web
+    upstream: sign-in
+    method: POST
+    path: /oauth2/token
+    fields: {grant_type: {in: [authorization_code]}, code: {}, redirect_uri: {in: ["https://app.example.com/callback"]}, code_verifier: {}}

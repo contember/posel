@@ -1,0 +1,20 @@
+# A language model API: the model and the size of an answer are in the body.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  models:
+    origin: https://models.example.com
+    answerTimeout: 2m
+    auth: [{module: bearer, token: "file://models"}]
+    body: {module: json}
+    maxBody: 1048576
+grants:
+  complete:
+    principal: web
+    upstream: models
+    method: POST
+    path: /api/v1/chat/completions
+    fields: {model: {in: [vendor/small]}, max_tokens: {max: 2000, min: 1}, messages.**: {}, stream: {in: [true, false], optional: true}}

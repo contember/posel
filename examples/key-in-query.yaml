@@ -1,0 +1,12 @@
+# Exports whose key is a query parameter.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  exports:
+    origin: https://exports.example.com
+    auth: [{module: query, name: key, value: "file://exports"}]
+grants:
+  reviews: {principal: web, upstream: exports, method: GET, path: /direct/dotaznik/export-review.php, query: {from: {pattern: '\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', optional: true}}}
