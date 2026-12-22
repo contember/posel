@@ -1,0 +1,194 @@
+package core
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
+
+type Kind int
+
+const (
+	// Text comes from a source without types: a path, a query, a form or XML.
+	Text Kind = iota
+	String
+	Number
+	Bool
+	Null
+	Empty
+)
+
+// Field is one leaf of a request body under its full path, e.g. `totalPrice.amount` or `to[]`.
+type Field struct {
+	Path  string
+	Value string
+	Kind  Kind
+}
+
+// Rule limits one value. An empty rule accepts any value and only says that the field may be present.
+type Rule struct {
+	In        []json.RawMessage `json:"in,omitempty"`
+	Pattern   string            `json:"pattern,omitempty"`
+	Min       *json.Number      `json:"min,omitempty"`
+	Max       *json.Number      `json:"max,omitempty"`
+	MaxLength int               `json:"maxLength,omitempty"`
+	Optional  bool              `json:"optional,omitempty"`
+	Repeat    bool              `json:"repeat,omitempty"`
+
+	in       []Field
+	pattern  *regexp.Regexp
+	min, max *big.Rat
+}
+
+var plainNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,17})(\.[0-9]{1,9})?$`)
+
+func (r *Rule) prepare() error {
+	r.in = nil
+	for _, raw := range r.In {
+		f, err := scalar(raw)
+		if err != nil {
+			return err
+		}
+		r.in = append(r.in, f)
+	}
+	if r.Pattern != "" {
+		p, err := regexp.Compile(`\A(?:` + r.Pattern + `)\z`)
+		if err != nil {
+			return fmt.Errorf("pattern: %w", err)
+		}
+		r.pattern = p
+	}
+	var err error
+	if r.min, err = bound(r.Min); err != nil {
+		return err
+	}
+	if r.max, err = bound(r.Max); err != nil {
+		return err
+	}
+	// A limit from above alone would let a negative amount through.
+	if r.max != nil && r.min == nil {
+		r.min = new(big.Rat)
+	}
+	return nil
+}
+
+func bound(n *json.Number) (*big.Rat, error) {
+	if n == nil {
+		return nil, nil
+	}
+	if !plainNumber.MatchString(n.String()) {
+		return nil, fmt.Errorf("limit %q is not a plain decimal number", n.String())
+	}
+	v, _ := new(big.Rat).SetString(n.String())
+	return v, nil
+}
+
+func scalar(raw json.RawMessage) (Field, error) {
+	fields, err := FlattenJSON(raw)
+	if err != nil {
+		return Field{}, err
+	}
+	if len(fields) != 1 || fields[0].Path != "" || fields[0].Kind == Empty {
+		return Field{}, fmt.Errorf("`in` takes only strings, numbers and booleans")
+	}
+	return fields[0], nil
+}
+
+func (r *Rule) allows(f Field) bool {
+	if r.in != nil {
+		found := false
+		for _, want := range r.in {
+			if want.Value == f.Value && (f.Kind == Text || f.Kind == want.Kind) {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if r.pattern != nil && (f.Kind == Empty || !r.pattern.MatchString(f.Value)) {
+		return false
+	}
+	if r.MaxLength > 0 && utf8.RuneCountInString(f.Value) > r.MaxLength {
+		return false
+	}
+	if r.min == nil && r.max == nil {
+		return true
+	}
+	// A number sent as a JSON string is refused: whether the vendor converts it is not ours to guess.
+	if f.Kind != Number && f.Kind != Text || !plainNumber.MatchString(f.Value) {
+		return false
+	}
+	v, _ := new(big.Rat).SetString(f.Value)
+	return (r.min == nil || v.Cmp(r.min) >= 0) && (r.max == nil || v.Cmp(r.max) <= 0)
+}
+
+// Rules names every field a request may carry. A field without a rule is refused, so a new parameter of the vendor's
+// API is closed until somebody opens it. A name ending in `.**` covers a whole subtree.
+type Rules map[string]*Rule
+
+func (rs Rules) prepare() error {
+	for name, r := range rs {
+		if r == nil {
+			r = &Rule{}
+			rs[name] = r
+		}
+		if err := r.prepare(); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (rs Rules) find(path string) *Rule {
+	if r, ok := rs[path]; ok {
+		return r
+	}
+	for name, r := range rs {
+		prefix, ok := strings.CutSuffix(name, ".**")
+		if ok && (path == prefix || strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[]")) {
+			return r
+		}
+	}
+	return nil
+}
+
+// check returns the name of the first field that breaks the rules, or "".
+func (rs Rules) check(fields []Field) string {
+	seen := map[string]int{}
+	for _, f := range fields {
+		r := rs.find(f.Path)
+		if r == nil || !r.allows(f) {
+			return orRoot(f.Path)
+		}
+		seen[f.Path]++
+		// Two values under one name leave it to the vendor which one counts.
+		if seen[f.Path] > 1 && f.Kind == Text && !r.Repeat {
+			return f.Path
+		}
+	}
+	for name, r := range rs {
+		if !r.Optional && !strings.HasSuffix(name, ".**") && seen[name] == 0 {
+			return name
+		}
+	}
+	return ""
+}
+
+func orRoot(path string) string {
+	if path == "" {
+		return "(body)"
+	}
+	return path
+}
+
+func paramFields(params []Param) []Field {
+	out := make([]Field, len(params))
+	for i, p := range params {
+		out[i] = Field{Path: p.Name, Value: p.Value}
+	}
+	return out
+}

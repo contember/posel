@@ -1,0 +1,75 @@
+package core
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+// Tokens caches the short-lived tokens that vendors issue. A key names the exchange, the account and the version of
+// the long-lived credential, so a rotated credential never meets a token of the old one.
+type Tokens struct {
+	flight singleflight.Group
+	mu     sync.Mutex
+	cached map[string]Token
+}
+
+type Token struct {
+	Value   string
+	Expires time.Time
+}
+
+func NewTokens() *Tokens { return &Tokens{cached: map[string]Token{}} }
+
+const tokenTimeout = 10 * time.Second
+
+// Get returns the cached token or runs the exchange once for all who wait. The exchange has its own time limit and
+// does not end with the caller that started it.
+func (t *Tokens) Get(ctx context.Context, key string, exchange func(context.Context) (Token, error)) (string, error) {
+	t.mu.Lock()
+	token, ok := t.cached[key]
+	t.mu.Unlock()
+	if ok && time.Now().Before(token.Expires) {
+		return token.Value, nil
+	}
+	ch := t.flight.DoChan(key, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), tokenTimeout)
+		defer cancel()
+		token, err := exchange(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Ends early, so a token does not expire on the way; a short one keeps half of its life.
+		life := time.Until(token.Expires)
+		token.Expires = token.Expires.Add(-min(time.Minute, life/2))
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for k, old := range t.cached {
+			if time.Now().After(old.Expires) {
+				delete(t.cached, k)
+			}
+		}
+		t.cached[key] = token
+		return token, nil
+	})
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(Token).Value, nil
+	case <-ctx.Done():
+		return "", FailBeforeSend("caller-gone")
+	}
+}
+
+// Drop forgets a token the vendor refused, unless a newer one has replaced it. The refused call is not repeated.
+func (t *Tokens) Drop(key, value string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cached[key].Value == value {
+		delete(t.cached, key)
+	}
+}

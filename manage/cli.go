@@ -1,0 +1,227 @@
+package manage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	caddycmd "github.com/caddyserver/caddy/v2/cmd"
+	"github.com/spf13/cobra"
+)
+
+// Caddy already owns `validate`, `run` and `reload`, and one name cannot be registered twice, so ours are grouped
+// under `ctl`.
+func init() {
+	caddycmd.RegisterCommand(caddycmd.Command{
+		Name: "ctl", Short: "Manages a running Posel through its management API",
+		CobraFunc: func(cmd *cobra.Command) { addCommands(cmd) },
+	})
+}
+
+type client struct{ server, certificate, key, ca string }
+
+func (c *client) do(method, path string, in, out any) error {
+	h, err := mtlsClient(c.certificate, c.key, c.ca)
+	if err != nil {
+		return err
+	}
+	return call(context.Background(), h, method, strings.TrimSuffix(c.server, "/")+path, in, out)
+}
+
+func addCommands(root *cobra.Command) {
+	c := &client{}
+	f := root.PersistentFlags()
+	f.StringVar(&c.server, "server", os.Getenv("POSEL_SERVER"), "address of the management API")
+	f.StringVar(&c.certificate, "cert", os.Getenv("POSEL_CERT"), "client certificate file")
+	f.StringVar(&c.key, "key", os.Getenv("POSEL_KEY"), "client key file")
+	f.StringVar(&c.ca, "ca", os.Getenv("POSEL_CA"), "CA file of the management API")
+
+	add := func(use, short string, run func(args []string) error, flags func(*cobra.Command), args cobra.PositionalArgs) {
+		cmd := &cobra.Command{Use: use, Short: short, Args: args, SilenceUsage: true, RunE: func(_ *cobra.Command, args []string) error { return run(args) }}
+		if flags != nil {
+			flags(cmd)
+		}
+		root.AddCommand(cmd)
+	}
+	show := func(path string) func([]string) error {
+		return func([]string) error {
+			var out json.RawMessage
+			if err := c.do(http.MethodGet, path, nil, &out); err != nil {
+				return err
+			}
+			return printJSON(out)
+		}
+	}
+
+	var file string
+	fileFlag := func(cmd *cobra.Command) {
+		cmd.Flags().StringVarP(&file, "file", "f", "", "spec file")
+		_ = cmd.MarkFlagRequired("file")
+	}
+	read := func() (string, error) {
+		raw, err := os.ReadFile(file)
+		return string(raw), err
+	}
+	add("validate", "Checks a spec on the server without applying it", func([]string) error {
+		spec, err := read()
+		if err != nil {
+			return err
+		}
+		var out json.RawMessage
+		if err := c.do(http.MethodPost, "/v1/validate", planRequest{spec}, &out); err != nil {
+			return err
+		}
+		fmt.Println("valid")
+		return nil
+	}, fileFlag, cobra.NoArgs)
+	add("plan", "Shows what an apply would change", func([]string) error {
+		spec, err := read()
+		if err != nil {
+			return err
+		}
+		var out applied
+		if err := c.do(http.MethodPost, "/v1/plan", planRequest{spec}, &out); err != nil {
+			return err
+		}
+		fmt.Printf("against revision %d\n", out.Revision)
+		printChanges(&out)
+		return nil
+	}, fileFlag, cobra.NoArgs)
+
+	var ifRevision int
+	add("apply", "Applies a spec if the expected revision is still active", func([]string) error {
+		spec, err := read()
+		if err != nil {
+			return err
+		}
+		var out applied
+		if err := c.do(http.MethodPost, "/v1/apply", applyRequest{spec, &ifRevision}, &out); err != nil {
+			return err
+		}
+		printChanges(&out)
+		fmt.Printf("revision %d\n", out.Revision)
+		return nil
+	}, func(cmd *cobra.Command) {
+		fileFlag(cmd)
+		cmd.Flags().IntVar(&ifRevision, "if-revision", 0, "revision the change was planned against")
+		_ = cmd.MarkFlagRequired("if-revision")
+	}, cobra.NoArgs)
+
+	var to, rollbackIf int
+	add("rollback", "Applies an earlier spec again, as a new revision", func([]string) error {
+		var out applied
+		if err := c.do(http.MethodPost, "/v1/rollback", rollbackRequest{to, &rollbackIf}, &out); err != nil {
+			return err
+		}
+		printChanges(&out)
+		fmt.Printf("revision %d\n", out.Revision)
+		return nil
+	}, func(cmd *cobra.Command) {
+		cmd.Flags().IntVar(&to, "to", 0, "revision to return to")
+		cmd.Flags().IntVar(&rollbackIf, "if-revision", 0, "revision that is active now")
+		_ = cmd.MarkFlagRequired("to")
+		_ = cmd.MarkFlagRequired("if-revision")
+	}, cobra.NoArgs)
+
+	add("spec", "Prints the active spec", show("/v1/spec"), nil, cobra.NoArgs)
+	add("status", "Prints revisions, modules, secrets' freshness and replicas", show("/v1/status"), nil, cobra.NoArgs)
+	add("revisions", "Lists the revisions", show("/v1/revisions"), nil, cobra.NoArgs)
+	add("suspensions", "Lists the suspensions", show("/v1/suspensions"), nil, cobra.NoArgs)
+	add("audit", "Prints the audit", show("/v1/audit"), nil, cobra.NoArgs)
+
+	var upstream, principal, grant, reason string
+	var duration time.Duration
+	add("pause", "Suspends an upstream, a principal or a grant and prints the ID for resume", func([]string) error {
+		q := suspendRequest{Reason: reason, Expires: caddy.Duration(duration)}
+		named := 0
+		for kind, target := range map[string]string{"upstream": upstream, "principal": principal, "grant": grant} {
+			if target != "" {
+				q.Kind, q.Target = kind, target
+				named++
+			}
+		}
+		if named != 1 {
+			return errors.New("name one of --upstream, --principal and --grant")
+		}
+		var out struct {
+			ID string `json:"id"`
+		}
+		var raw json.RawMessage
+		if err := c.do(http.MethodPost, "/v1/suspensions", q, &raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		fmt.Println(out.ID)
+		return nil
+	}, func(cmd *cobra.Command) {
+		cmd.Flags().StringVar(&upstream, "upstream", "", "upstream to stop")
+		cmd.Flags().StringVar(&principal, "principal", "", "principal to stop")
+		cmd.Flags().StringVar(&grant, "grant", "", "grant to stop")
+		cmd.Flags().StringVar(&reason, "reason", "", "why")
+		cmd.Flags().DurationVar(&duration, "for", 0, "how long; until resumed when absent")
+		_ = cmd.MarkFlagRequired("reason")
+	}, cobra.NoArgs)
+	add("resume <id>", "Ends one suspension", func(args []string) error {
+		var out json.RawMessage
+		return c.do(http.MethodDelete, "/v1/suspensions/"+url.PathEscape(args[0]), nil, &out)
+	}, nil, cobra.ExactArgs(1))
+	add("refresh <upstream>", "Re-reads the secrets of an upstream now", func(args []string) error {
+		var out json.RawMessage
+		if err := c.do(http.MethodPost, "/v1/refresh", refreshRequest{args[0]}, &out); err != nil {
+			return err
+		}
+		return printJSON(out)
+	}, nil, cobra.ExactArgs(1))
+
+	var q ExplainRequest
+	var bodyFile string
+	add("explain", "Judges a call without sending it", func([]string) error {
+		if bodyFile != "" {
+			raw, err := os.ReadFile(bodyFile)
+			if err != nil {
+				return err
+			}
+			text := string(raw)
+			q.Body = &text
+		}
+		var out json.RawMessage
+		if err := c.do(http.MethodPost, "/v1/explain", q, &out); err != nil {
+			return err
+		}
+		return printJSON(out)
+	}, func(cmd *cobra.Command) {
+		cmd.Flags().StringVar(&q.Principal, "principal", "", "who calls")
+		cmd.Flags().StringVar(&q.Upstream, "upstream", "", "upstream ID")
+		cmd.Flags().StringVar(&q.Method, "method", "GET", "method")
+		cmd.Flags().StringVar(&q.Path, "path", "", "path with query")
+		cmd.Flags().StringVar(&q.Subject, "subject", "", "account the call acts for")
+		cmd.Flags().StringVar(&q.ContentType, "content-type", "application/json", "type of the body")
+		cmd.Flags().StringVar(&bodyFile, "body", "", "file with the body")
+	}, cobra.NoArgs)
+}
+
+func printChanges(a *applied) {
+	if len(a.Changes) == 0 {
+		fmt.Println("no changes")
+	}
+	for _, line := range a.Changes {
+		fmt.Println(line)
+	}
+}
+
+func printJSON(raw json.RawMessage) error {
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err == nil {
+		fmt.Println(string(out))
+	}
+	return err
+}
