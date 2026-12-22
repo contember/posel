@@ -150,7 +150,10 @@ func (a *App) reserve(ctx context.Context, d *Decision, timeout time.Duration) (
 	}
 	d.attempt = r.Attempt
 	settle = func(o Outcome) { a.settler.end(r, o) }
-	a.settler.begin(r.Attempt)
+	if !a.settler.begin(r.Attempt) {
+		a.log.Error("too many calls wait for the state store to take how they ended; the call was not sent", "call", d.CallID)
+		return nil, stateUnavailable
+	}
 	reserving, cancel := context.WithTimeout(ctx, ledgerTimeout)
 	defer cancel()
 	err := a.ledger.Reserve(reserving, r, d.limited.Daily.Max, d.suspensions)

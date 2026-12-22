@@ -14,11 +14,14 @@ type settler struct {
 	log    *slog.Logger
 	// pause is the first one between two tries. It grows up to longestPause.
 	pause time.Duration
+	// patience is how long close may go on writing.
+	patience time.Duration
 
 	mu sync.Mutex
-	// open are the attempts whose end the store does not have from us yet.
+	// open are the attempts whose end the store does not have from us yet, running or waiting.
 	open    map[string]bool
 	waiting []settlement
+	closed  bool
 	// ctx ends with the app, done is closed when nobody repeats a write any more; nil while nothing waits.
 	ctx  context.Context
 	stop context.CancelFunc
@@ -30,18 +33,27 @@ type settlement struct {
 	outcome Outcome
 }
 
-const longestPause = 30 * time.Second
+const (
+	longestPause = 30 * time.Second
+	// maxOpen bounds the memory while the store is down. At 10 ms for a write they all fit into the patience of close.
+	maxOpen = 500
+)
 
 func newSettler(ledger Ledger, log *slog.Logger) *settler {
-	s := &settler{ledger: ledger, log: log, pause: time.Second, open: map[string]bool{}}
+	s := &settler{ledger: ledger, log: log, pause: time.Second, patience: ledgerTimeout, open: map[string]bool{}}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	return s
 }
 
-func (s *settler) begin(attempt string) {
+// begin says whether there is room for one more attempt.
+func (s *settler) begin(attempt string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.open) >= maxOpen {
+		return false
+	}
 	s.open[attempt] = true
+	return true
 }
 
 // drop is for an attempt that the store refused, so it holds nothing.
@@ -58,9 +70,13 @@ func (s *settler) end(r Reservation, o Outcome) {
 	if err == nil {
 		return
 	}
-	s.log.Error("the end of a call was not written down; its amount stays in the day's total until that succeeds", "reservation", r.ID, "attempt", r.Attempt, "call", r.Call, "outcome", o, "error", err)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		s.lost(x, err)
+		return
+	}
+	s.log.Error("the end of a call was not written down; its amount stays in the day's total until that succeeds", "reservation", r.ID, "attempt", r.Attempt, "call", r.Call, "outcome", o, "error", err)
 	if s.waiting = append(s.waiting, x); s.done == nil && s.ctx.Err() == nil {
 		s.done = make(chan struct{})
 		go s.repeat(s.done)
@@ -77,6 +93,9 @@ func (s *settler) repeat(done chan struct{}) {
 			return
 		}
 		for {
+			if s.ctx.Err() != nil {
+				return // close has the rest
+			}
 			s.mu.Lock()
 			if len(s.waiting) == 0 {
 				s.done = nil
@@ -113,8 +132,16 @@ func (s *settler) write(ctx context.Context, x settlement) error {
 	return nil
 }
 
-// close tries once more what still waits.
+func (s *settler) lost(x settlement, err error) {
+	s.log.Error("the end of a call is lost; look it up at the vendor", "reservation", x.ID, "attempt", x.Attempt, "call", x.Call, "outcome", x.outcome, "error", err)
+}
+
+// close tries once more what still waits. It starts no write after its patience, and waits for one that runs: a file
+// cannot give up in the middle of one.
 func (s *settler) close() {
+	deadline := time.Now().Add(s.patience)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
 	s.stop()
 	s.mu.Lock()
 	done := s.done
@@ -122,15 +149,18 @@ func (s *settler) close() {
 	if done != nil {
 		<-done
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), ledgerTimeout)
-	defer cancel()
 	s.mu.Lock()
 	waiting := s.waiting
-	s.waiting = nil
+	s.waiting, s.closed = nil, true
 	s.mu.Unlock()
 	for _, x := range waiting {
-		if err := s.write(ctx, x); err != nil {
-			s.log.Error("the end of a call is lost; look it up at the vendor", "reservation", x.ID, "attempt", x.Attempt, "call", x.Call, "outcome", x.outcome, "error", err)
+		// By the clock: on a busy machine the context may learn of its end late.
+		err := context.DeadlineExceeded
+		if time.Now().Before(deadline) {
+			err = s.write(ctx, x)
+		}
+		if err != nil {
+			s.lost(x, err)
 		}
 	}
 }

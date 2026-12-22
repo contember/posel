@@ -102,7 +102,7 @@ posel release <id> <attempt> --reason "not in the vendor's portal"
 
 A release is refused when the vendor confirmed the operation, when its call may still be running, and when the attempt is not the one that holds the amount now. Posel refuses it for as long as it runs the call itself. A call of a process that has died can be released once its time limits have passed. Nobody knows how that one ended, and the vendor may show it late, so release it only on the vendor's clear word that it did not happen.
 
-When the state cannot take how a call ended, Posel keeps the outcome and writes it again until that succeeds, at the latest at its own end. `posel status` counts those as `unwrittenOutcomes`. Until then the amount stays, a release is refused and the operation ends as `already-sent`, also one that was never sent. If the process dies before that, the operation stays blocked: after a look at the vendor, release the amount and give the operation a new identity.
+When the state cannot take how a call ended, Posel keeps the outcome and writes it again until that succeeds, at the latest at its own end. `posel status` counts those as `unwrittenOutcomes`. Until then the amount stays, a release is refused and the operation ends as `already-sent`, also one that was never sent. Posel keeps at most 500 calls with a daily limit that run or wait like this. Over that, further ones are not sent and end as `maybe-sent`, `state-unavailable`. If the process dies before that, the operation stays blocked: after a look at the vendor, release the amount and give the operation a new identity.
 
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 
@@ -126,7 +126,9 @@ See `examples/gpwebpay.yaml`.
 
 ## The end of the process
 
-On SIGTERM Posel takes no new connections and lets running calls finish for `gracePeriod` (20 seconds by default). A call that is still running then, or still being received, ends as `maybe-sent` or `not-sent` with the reason `stopping`. The platform must wait longer than `gracePeriod` plus 5 seconds before it kills the process.
+On SIGTERM Posel takes no new connections and lets running calls finish for `gracePeriod` (20 seconds by default). A call that is still running then, or still being received, ends as `maybe-sent` or `not-sent` with the reason `stopping`.
+
+Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5 to write down how calls with a daily limit ended. So the platform must wait at least `gracePeriod` plus 10 seconds before it kills the process. Give it more on a slow disk: a write to the file that has begun cannot be interrupted. An end that was not written in time is in the log as `the end of a call is lost`, with its reservation and attempt. Its amount stays; look at the vendor before you release it.
 
 ## Limits
 

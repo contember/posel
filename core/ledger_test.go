@@ -75,6 +75,7 @@ func TestReservation(t *testing.T) {
 // scripted is a store that fails or remembers an earlier attempt, as the test wants.
 type scripted struct {
 	reserve, look error
+	settle        error
 	earlier       bool
 	taken         []Reservation
 	settled       []Outcome
@@ -86,7 +87,7 @@ func (s *scripted) Reserve(_ context.Context, r Reservation, _, _ int64) error {
 }
 func (s *scripted) Settle(_ context.Context, _, _ string, o Outcome) error {
 	s.settled = append(s.settled, o)
-	return nil
+	return s.settle
 }
 func (s *scripted) Earlier(context.Context, string, string) (bool, error) { return s.earlier, s.look }
 
