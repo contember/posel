@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,9 +20,10 @@ import (
 // transport is the last step of a call: it writes the vendor's request anew from the decision, adds the credentials
 // and sends it once.
 type transport struct {
-	app    *App
-	origin *url.URL
-	auths  []Auth
+	app      *App
+	origin   *url.URL
+	auths    []Auth
+	refusals []int
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
@@ -42,7 +44,7 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	if u.AnswerTimeout != nil {
 		timeout = time.Duration(*u.AnswerTimeout)
 	}
-	t := &transport{app: ctx.App, origin: origin, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
+	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	for _, raw := range u.Auth {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
@@ -215,6 +217,16 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		}
 	}
 	outcome = Unknown
+	if slices.Contains(t.refusals, res.StatusCode) {
+		outcome = NotDone
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		for _, a := range t.auths {
+			if r, ok := a.(Rejectable); ok {
+				r.Rejected(call)
+			}
+		}
+	}
 	if t.readers != nil {
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxReadAnswer+1))
 		switch {

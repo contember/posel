@@ -28,6 +28,8 @@ type Decision struct {
 	limited     *Grant
 	suspensions int64
 	attempt     string // the reservation's, once there is one
+	// operationID is the caller's name for the operation.
+	operationID string
 	sentAt      time.Time
 	answerMs    int64
 	masked      bool
@@ -61,6 +63,10 @@ type Auth interface {
 	// Apply runs before anything is sent, so its error means the call was not sent.
 	Apply(ctx context.Context, call *Call) error
 }
+
+// Rejectable is an Auth that wants to know that the vendor answered 401, so the next call does not use the same token.
+// The rejected call is not repeated.
+type Rejectable interface{ Rejected(call *Call) }
 
 // AnswerReader is an Auth that must see the whole answer before the caller does, such as to verify it.
 type AnswerReader interface {

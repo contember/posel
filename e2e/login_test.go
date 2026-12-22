@@ -1,0 +1,289 @@
+package e2e
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const orderHost = "orders.example.com"
+
+// orderDesk is a vendor that trades a user name and a password for a token and serves orders to its bearer.
+type orderDesk struct {
+	*vendor
+	w *world
+
+	mu               sync.Mutex
+	password, token  string
+	login, operation http.HandlerFunc // instead of the usual answer
+}
+
+func (w *world) orderDesk() *orderDesk {
+	d := &orderDesk{w: w}
+	d.rotate()
+	d.vendor = w.vendor(orderHost, func(rw http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		special := d.operation
+		if r.URL.Path == "/login" {
+			special = d.login
+		}
+		switch {
+		case special != nil:
+			special(rw, r)
+		case r.URL.Path == "/login":
+			var in map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in) != 2 || in["username"] != "shop" || in["password"] != d.password {
+				respond(rw, 401, `{"echo":"`+in["password"]+`"}`)
+				return
+			}
+			d.token = unique("token")
+			w.never(d.token)
+			respond(rw, 200, `{"accessToken":"`+d.token+`","expiresIn":7200}`)
+		case r.Header.Get("Authorization") != "Bearer "+d.token:
+			respond(rw, 401, `{}`)
+		default:
+			respond(rw, 200, `{}`)
+		}
+	})
+	return d
+}
+
+func (d *orderDesk) rotate() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.password = unique("password")
+	d.w.bundle("orders", map[string]string{"password": d.password})
+	d.w.file("secrets/orders-user", "shop")
+}
+
+func (d *orderDesk) change(f func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	f()
+}
+
+// got counts the logins and the operations so far.
+func (d *orderDesk) got() (logins, operations int) {
+	for _, r := range d.requests() {
+		if r.URI == "/login" {
+			logins++
+		} else {
+			operations++
+		}
+	}
+	return logins, operations
+}
+
+func (d *orderDesk) expect(t *testing.T, when string, logins, operations int) {
+	t.Helper()
+	if l, o := d.got(); l != logins || o != operations {
+		t.Fatalf("%s: %d logins and %d operations, want %d and %d", when, l, o, logins, operations)
+	}
+}
+
+func (w *world) orderSpec(login, daily string) string {
+	return w.specHead() + `
+upstreams:
+  orders:
+    origin: https://orders.example.com
+    auth:
+      - {module: json_login, url: "https://orders.example.com/login", username: "file://orders-user", password: "file://orders#password", tokenField: accessToken, expiresField: expiresIn` + login + `}
+    body: {module: json}
+    refusals: [400, 404, 422, 429]
+grants:
+  order: {principal: web, upstream: orders, method: GET, path: "/orders/{id}"}
+  refund:
+    principal: web
+    upstream: orders
+    method: POST
+    path: "/orders/{id}/refunds"
+    fields: {items: {}, totalPrice.amount: {min: 1, max: 1000}, totalPrice.currency: {in: [CZK, EUR]}}
+` + daily
+}
+
+// One login serves all calls until the token ends, the vendor refuses it or the password changes.
+func TestJSONLogin(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.controller(options{})
+	p.apply(w.orderSpec("", ""), 0)
+	get := func() answer { return p.get(orderHost, "/orders/1") }
+
+	results := make(chan answer, 10)
+	for range 10 {
+		go func() { results <- get() }()
+	}
+	for range 10 {
+		if a := <-results; a.status != 200 {
+			t.Fatal(a)
+		}
+	}
+	d.expect(t, "calls at once", 1, 10)
+	p.apply(w.orderSpec("", "")+"  other: {principal: web, upstream: orders, method: GET, path: /other}\n", 1)
+	get().want(t, 200, "answered", "")
+	d.expect(t, "a new revision", 1, 11)
+
+	// The vendor ends the token early. That call is not repeated, the next one logs in.
+	d.change(func() { d.token = unique("token") })
+	get().want(t, 401, "answered", "")
+	d.expect(t, "a refused token", 1, 12)
+	get().want(t, 200, "answered", "")
+	d.expect(t, "after a refused token", 2, 13)
+
+	d.rotate()
+	p.ok("operator", "refresh", "orders")
+	get().want(t, 200, "answered", "")
+	d.expect(t, "a new password", 3, 14)
+}
+
+func TestLoginTokenEnds(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	answer := `{"accessToken":"` + unique("token") + `"%s}`
+	stated := `,"expiresIn":2`
+	d.login = func(rw http.ResponseWriter, r *http.Request) { respond(rw, 200, fmt.Sprintf(answer, stated)) }
+	d.operation = ok
+	p := w.start(options{spec: w.orderSpec(", lifetime: 1h", "")})
+	get := func() { t.Helper(); p.get(orderHost, "/orders/1").want(t, 200, "answered", "") }
+	get()
+	get()
+	d.expect(t, "a fresh token", 1, 2)
+	d.change(func() { stated = "" })
+	time.Sleep(1100 * time.Millisecond) // half of its life
+	get()
+	d.expect(t, "before the token ends", 2, 3)
+	time.Sleep(1100 * time.Millisecond)
+	get()
+	d.expect(t, "a lifetime from the spec", 2, 4)
+}
+
+// Whatever goes wrong with the login, the operation was not sent and the caller learns that.
+func TestLoginFails(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.start(options{spec: w.orderSpec("", "")})
+	reply := func(status int, body string) http.HandlerFunc {
+		return func(rw http.ResponseWriter, r *http.Request) { respond(rw, status, body) }
+	}
+	for name, c := range map[string]struct {
+		login  http.HandlerFunc
+		reason string
+	}{
+		"refused, with an echo": {func(rw http.ResponseWriter, r *http.Request) {
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			respond(rw, 403, in["password"])
+		}, "login-refused"},
+		"redirected":     {func(rw http.ResponseWriter, r *http.Request) { http.Redirect(rw, r, "https://"+orderHost+"/x", 307) }, "login-refused"},
+		"failed":         {reply(503, ``), "login-unreachable"},
+		"cut":            {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, "login-unreachable"},
+		"not JSON":       {reply(200, `<html>`), "login-answer"},
+		"no token":       {reply(200, `{"expiresIn":60}`), "login-answer"},
+		"no lifetime":    {reply(200, `{"accessToken":"x"}`), "login-answer"},
+		"spent":          {reply(200, `{"accessToken":"x","expiresIn":0}`), "login-answer"},
+		"odd lifetime":   {reply(200, `{"accessToken":"x","expiresIn":"60"}`), "login-answer"},
+		"token of parts": {reply(200, `{"accessToken":"x\r\nX-Admin: 1","expiresIn":60}`), "login-answer"},
+	} {
+		d.change(func() { d.login = c.login })
+		if a := p.get(orderHost, "/orders/1"); a.result != "not-sent" || a.reason != c.reason {
+			t.Errorf("%s: %s", name, a)
+		}
+	}
+	if _, operations := d.got(); operations != 0 {
+		t.Errorf("%d operations were sent without a token", operations)
+	}
+	d.change(func() { d.login = nil })
+	p.get(orderHost, "/orders/1").want(t, 200, "answered", "")
+}
+
+// A vendor without a key for the operation: the application names it for Posel, and the vendor does not see the name.
+func TestDailyLimitByOperationHeader(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.controller(options{})
+	p.apply(w.orderSpec("", "    daily: {amount: totalPrice.amount, max: 1000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague}\n"), 0)
+	refund := func(order, operation string, amount int) answer {
+		header := map[string]string{"X-Posel-Operation": operation}
+		if operation == "" {
+			header = nil
+		}
+		return p.call(ask{method: "POST", host: orderHost, uri: "/orders/" + order + "/refunds", header: header,
+			body: fmt.Sprintf(`{"items":[],"totalPrice":{"amount":%d,"currency":"CZK"}}`, amount)})
+	}
+	expect := func(when string, total int64, operations int) {
+		t.Helper()
+		if got := p.total(); got != total {
+			t.Errorf("%s: the total is %d, want %d", when, got, total)
+		}
+		if _, got := d.got(); got != operations {
+			t.Fatalf("%s: the vendor got %d operations, want %d", when, got, operations)
+		}
+	}
+
+	refund("1", "", 100).want(t, 400, "refused", "operation-missing")
+	refund("1", "short", 100).want(t, 400, "refused", "operation-missing")
+	expect("without a name", 0, 0)
+	refund("1", "operation-1", 100).want(t, 200, "answered", "")
+	got := d.requests()
+	last := got[len(got)-1]
+	if last.Body != `{"items":[],"totalPrice":{"amount":100,"currency":"CZK"}}` {
+		t.Fatalf("the vendor got %s", last.Body)
+	}
+	for name := range last.Header {
+		if strings.HasPrefix(name, "X-Posel") {
+			t.Errorf("the vendor got %s", name)
+		}
+	}
+	refund("1", "operation-1", 100).want(t, 409, "maybe-sent", "already-sent")
+	expect("the same operation again", 100, 1)
+	refund("2", "operation-1", 100).want(t, 200, "answered", "")
+	expect("the same name at another order", 200, 2)
+
+	status := 422
+	d.change(func() { d.operation = func(rw http.ResponseWriter, r *http.Request) { respond(rw, status, `{}`) } })
+	refund("3", "operation-3", 500).want(t, 422, "answered", "")
+	expect("a refusal the spec names", 200, 3)
+	d.change(func() { status = 500 })
+	refund("4", "operation-4", 500).want(t, 500, "answered", "")
+	expect("an error that proves nothing", 700, 4)
+	d.change(func() { status = 401 })
+	refund("5", "operation-5", 100).want(t, 401, "answered", "")
+	expect("a refused token the spec does not name", 800, 5)
+	d.change(func() {
+		d.operation, d.login = nil, func(rw http.ResponseWriter, r *http.Request) { respond(rw, 503, ``) }
+	})
+	refund("6", "operation-6", 100).want(t, 502, "not-sent", "login-unreachable")
+	expect("a login that failed", 800, 5)
+	d.change(func() { d.login = nil })
+	refund("6", "operation-6", 201).want(t, 403, "refused", "daily-limit")
+	refund("6", "operation-6", 200).want(t, 200, "answered", "")
+	expect("up to the limit", 1000, 6)
+}
+
+func TestLoginSpec(t *testing.T) {
+	w := newWorld(t)
+	w.orderDesk()
+	p := w.controller(options{})
+	good := w.orderSpec("", "")
+	p.ok("deployer", "validate", "-f", w.file("good.yaml", good))
+	for name, c := range map[string]struct{ from, to, want string }{
+		"a failure as a refusal": {"429]", "500]", "does not prove"},
+		"a timeout as a refusal": {"429]", "408]", "does not prove"},
+		"a success as a refusal": {"429]", "200]", "does not prove"},
+		"plain login address":    {"https://orders.example.com/login", "http://orders.example.com/login", "https"},
+		"a foreign login":        {"https://orders.example.com/login", "https://login.example.org/login", "allows"},
+		"a literal password":     {"file://orders#password", "hunter2", "reference"},
+		"no user name":           {`username: "file://orders-user", `, "", "reference"},
+		"a negative lifetime":    {"tokenField", "lifetime: -1s, tokenField", "lifetime"},
+	} {
+		if !strings.Contains(good, c.from) {
+			t.Fatalf("%s: nothing to replace", name)
+		}
+		p.fails(c.want, "deployer", "validate", "-f", w.file("bad.yaml", strings.Replace(good, c.from, c.to, 1)))
+	}
+}

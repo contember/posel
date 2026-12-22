@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -43,6 +44,9 @@ type Upstream struct {
 	Body          json.RawMessage `json:"body,omitempty"`
 	MaxBody       *int64          `json:"maxBody,omitempty"`
 	AnswerTimeout *Duration       `json:"answerTimeout,omitempty"`
+	// Refusals are the statuses by which this vendor says that it did not carry a call out. They return the amount of a
+	// daily limit; any other error answer proves nothing.
+	Refusals []int `json:"refusals,omitempty"`
 }
 
 // Grant allows one principal one operation. Everything it does not name is refused.
@@ -174,6 +178,12 @@ func (u *Upstream) check() error {
 	}
 	if u.MaxBody != nil && *u.MaxBody < 1 || u.AnswerTimeout != nil && *u.AnswerTimeout <= 0 {
 		return errors.New("maxBody and answerTimeout must be above zero; leave them out for the default")
+	}
+	for _, status := range u.Refusals {
+		// A 5xx speaks for a server that failed, maybe after it had done its work, and a 408 for one that gave up waiting.
+		if status < 400 || status > 499 || status == http.StatusRequestTimeout {
+			return fmt.Errorf("refusals: %d does not prove that nothing happened", status)
+		}
 	}
 	return nil
 }

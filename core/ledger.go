@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +21,8 @@ type Daily struct {
 	// Amount is the body's field with a whole number, such as a sum in minor units.
 	Amount string `json:"amount"`
 	Max    int64  `json:"max"`
-	// Once names the fields that identify one operation. A repeated one is not sent again.
+	// Once names the fields that identify one operation, together with the path's parameters. A repeated one is not sent
+	// again. `X-Posel-Operation` stands for the caller's header, for a body without such a field.
 	Once []string `json:"once"`
 	// By names the fields that split the total, such as a merchant with a currency of its own.
 	By []string `json:"by,omitempty"`
@@ -35,6 +37,9 @@ func (d *Daily) prepare(fields Rules) (err error) {
 		return errors.New("amount, once and a max above zero are required")
 	}
 	for _, name := range slices.Concat([]string{d.Amount}, d.Once, d.By) {
+		if name == HeaderOperation && slices.Contains(d.Once, name) {
+			continue
+		}
 		// Each must be there exactly once, or the operation would have no identity or two amounts.
 		if r := fields[name]; r == nil || r.Optional || r.Repeat || strings.ContainsAny(name, "[]*") {
 			return fmt.Errorf("%q must be a required field of its own among fields", name)
@@ -103,16 +108,26 @@ const ledgerTimeout = 5 * time.Second
 
 // identity finds the operation of a judged call and the total it belongs to.
 func (d *Decision) identity(g *Grant) (id, counter string, about map[string]string) {
-	about = map[string]string{"operation": g.Operation}
+	about = map[string]string{"operation": strings.TrimSpace(g.Method + " " + g.Path + " " + g.Operation)}
+	var parameters []string
+	for i, s := range g.path {
+		if s.param != "" {
+			about[s.param] = d.Target.Segments[i]
+			parameters = append(parameters, about[s.param])
+		}
+	}
 	pick := func(names []string) (out []string) {
 		for _, n := range names {
 			about[n] = d.Document.Value(n)
+			if n == HeaderOperation {
+				about[n] = d.operationID
+			}
 			out = append(out, n, about[n])
 		}
 		return out
 	}
 	counter = digest(append([]string{d.origin, d.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}, pick(g.Daily.By)...))
-	return digest(append([]string{counter}, pick(g.Daily.Once)...)), counter, about
+	return digest(slices.Concat([]string{counter}, parameters, pick(g.Daily.Once))), counter, about
 }
 
 // reservation describes what a judged call takes from its grant's limit. It ends within `patience`.
@@ -122,6 +137,9 @@ func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) 
 		// A negative amount would make room in the total.
 		return Reservation{}, Refuse("field-refused")
 	}
+	if slices.Contains(g.Daily.Once, HeaderOperation) && !plainKey.MatchString(d.operationID) {
+		return Reservation{}, RefuseStatus("operation-missing", 400)
+	}
 	id, counter, about := d.identity(g)
 	return Reservation{
 		ID: id, Attempt: rand.Text(), Counter: counter,
@@ -129,6 +147,9 @@ func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) 
 		Principal: d.Principal, Upstream: d.Upstream, Grant: d.Grant, Call: d.CallID, At: now.UTC(), Until: now.UTC().Add(patience),
 	}, nil
 }
+
+// plainKey bounds what a caller can write into the state.
+var plainKey = regexp.MustCompile(`^[A-Za-z0-9._:/+=-]{8,128}$`)
 
 func digest(parts []string) string {
 	raw, err := json.Marshal(parts)

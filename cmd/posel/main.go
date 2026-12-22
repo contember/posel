@@ -14,6 +14,7 @@ import (
 	_ "github.com/contember/posel/modules/bearer"
 	_ "github.com/contember/posel/modules/gpwebpay"
 	_ "github.com/contember/posel/modules/identity"
+	_ "github.com/contember/posel/modules/login"
 	_ "github.com/contember/posel/modules/provider"
 	"github.com/contember/posel/server"
 )

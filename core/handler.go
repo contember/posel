@@ -155,7 +155,7 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 	grant := s.Spec.Grants[d.Grant]
 	d.pattern, d.operation = grant.Path, grant.Operation
 	if grant.Daily != nil {
-		d.limited = grant
+		d.limited, d.operationID = grant, strings.Join(r.Header.Values(HeaderOperation), ",")
 	}
 	release()
 	if ctx.Err() != nil {

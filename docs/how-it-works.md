@@ -73,7 +73,7 @@ A grant can bound the sum of an amount over one day:
 daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], timeZone: Europe/Prague}
 ```
 
-`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation. `by` splits the total, for example by merchant. They are compared as text, so `7` and `07` are two values; a `pattern` should let only one spelling through. The day starts at midnight in `timeZone`, UTC when it is absent.
+`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation, together with the parameters in the path. When the body has no such field, `once: [X-Posel-Operation]` takes the application's own name for the operation from that header; it has 8 to 128 characters and the vendor never sees it. `by` splits the total, for example by merchant. They are compared as text, so `7` and `07` are two values; a `pattern` should let only one spelling through. The day starts at midnight in `timeZone`, UTC when it is absent.
 
 Store the identity of an operation before its first attempt and use the same one for every retry. A retry under a new one is a new operation: it goes out at once, and Posel cannot tell that the money was meant once.
 
@@ -104,6 +104,8 @@ A release is refused when the vendor confirmed the operation, when its call may 
 
 When the state cannot take how a call ended, Posel keeps the outcome and writes it again until that succeeds, at the latest at its own end. `posel status` counts those as `unwrittenOutcomes`. Until then the amount stays, a release is refused and the operation ends as `already-sent`, also one that was never sent. Posel keeps at most 500 calls with a daily limit that run or wait like this. Over that, further ones are not sent and end as `maybe-sent`, `state-unavailable`. If the process dies before that, the operation stays blocked: after a look at the vendor, release the amount and give the operation a new identity.
 
+The vendor's proof of a refusal is what a module can verify, or a status the upstream lists in `refusals`, such as `[400, 404, 422, 429]`. List only those by which this vendor's API says that nothing was done. A 408 and 5xx are not accepted there.
+
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 
 When the state file cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
@@ -123,6 +125,16 @@ Without the gateway's certificate nothing is sent, as no answer could be verifie
 - A refund does not name its currency. The amount counts in the one the payment was made in, so a merchant number should have one currency, or limits set for the strongest.
 
 See `examples/gpwebpay.yaml`.
+
+## Login with a name and a password
+
+`auth: [{module: json_login, url: …, username: …, password: …}]` posts both as a JSON object to `url`, reads a token from the JSON answer and sends it as a bearer. `usernameField`, `passwordField`, `tokenField` and `expiresField` rename the members, `lifetime` is used when the answer states none. The login takes at most 10 seconds and counts into `answerTimeout`.
+
+One token serves all calls until a minute before it ends, also after a new revision. It is kept in memory only. A changed password gets a new token.
+
+When the vendor answers 401, the caller gets that answer and Posel forgets the token, so the next call logs in again. The refused call is not repeated. A login that fails means `not-sent`, with the reason `login-refused`, `login-unreachable` or `login-answer`.
+
+See `examples/json-login.yaml`.
 
 ## The end of the process
 
