@@ -28,6 +28,8 @@ go test ./... -race
 
 The end-to-end tests build the binary and run it against mocks on localhost. They call no external service.
 
+Dependencies are updated by hand: Go and its modules in `go.mod`, the actions and `govulncheck` in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
+
 ## License
 
 MIT
