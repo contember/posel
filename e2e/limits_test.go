@@ -243,7 +243,7 @@ func TestCallerStopsReading(t *testing.T) {
 	t.Run("a slow reader is fine", func(t *testing.T) {
 		w := newWorld(t)
 		const size = 24 << 20
-		w.vendor(apiHost, func(rw http.ResponseWriter, r *http.Request) { _, _ = rw.Write(make([]byte, size)) })
+		w.vendor(apiHost, func(rw http.ResponseWriter, r *http.Request) { _, _ = rw.Write(bytes.Repeat([]byte("x"), size)) })
 		p := w.start(options{spec: w.apiSpec(""), extra: "callerTimeout: 1s\n"})
 		res := must(p.client().Do(p.request(ask{method: "GET", host: apiHost, uri: "/v1/1"})))
 		defer res.Body.Close()
