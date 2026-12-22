@@ -103,8 +103,7 @@ func (g *Graph) Apply(ctx context.Context, call *core.Call) error {
 		if g.AppID == "" {
 			return core.Refuse("subject-refused")
 		}
-		call.SetHeader("Authorization", "Bearer "+g.AppID+"|"+secret)
-		return nil
+		use = g.AppID + "|" + secret
 	default:
 		if use, err = g.pageToken(ctx, call, version, system, secret); err != nil {
 			return err
@@ -127,20 +126,21 @@ func (g *Graph) Apply(ctx context.Context, call *core.Call) error {
 		}
 	}
 	call.SetHeader("Authorization", "Bearer "+use, use)
-	call.AddQuery("appsecret_proof", proof(use, secret))
+	if call.Subject != AppSubject {
+		call.AddQuery("appsecret_proof", proof(use, secret))
+	}
 	return nil
 }
 
 const pageTokenLife = time.Hour
 
-func (g *Graph) tokenKey(page, system string) string {
-	sum := sha256.Sum256([]byte("meta-page\x00" + page + "\x00" + system))
-	return string(sum[:])
+func (g *Graph) tokenKey(call *core.Call, system, secret string) string {
+	return core.TokenKey("meta-page", call.Origin(), call.Target.Segments[0], call.Subject, system, secret)
 }
 
 // pageToken asks Graph for the page's own token. The caller never sees it.
 func (g *Graph) pageToken(ctx context.Context, call *core.Call, version, system, secret string) (string, error) {
-	return g.app.Tokens.Get(ctx, g.tokenKey(call.Subject, system), func(ctx context.Context) (core.Token, error) {
+	return g.app.Tokens.Get(ctx, g.tokenKey(call, system, secret), func(ctx context.Context) (core.Token, error) {
 		doc, err := g.get(ctx, call, "/"+version+"/"+url.PathEscape(call.Subject), url.Values{"fields": {"access_token"}}, system, secret)
 		if err != nil {
 			return core.Token{}, err
@@ -165,8 +165,10 @@ func (g *Graph) get(ctx context.Context, call *core.Call, path string, query url
 
 // Rejected forgets the page's token.
 func (g *Graph) Rejected(call *core.Call) {
-	if system, _, err := g.token.Get(context.Background()); err == nil {
-		g.app.Tokens.Drop(g.tokenKey(call.Subject, system), strings.TrimPrefix(call.Header.Get("Authorization"), "Bearer "))
+	system, _, err := g.token.Get(context.Background())
+	secret, _, err2 := g.secret.Get(context.Background())
+	if err == nil && err2 == nil {
+		g.app.Tokens.Drop(g.tokenKey(call, system, secret), strings.TrimPrefix(call.Header.Get("Authorization"), "Bearer "))
 	}
 }
 
@@ -222,7 +224,11 @@ func scrub(v any) (any, bool) {
 		q.Del("access_token")
 		q.Del("appsecret_proof")
 		u.RawQuery = q.Encode()
-		return u.String(), true
+		// Text that is no link, or a link with the token elsewhere, goes as a whole.
+		if out := u.String(); u.Host != "" && !strings.Contains(out, "access_token=") && !strings.Contains(out, "appsecret_proof=") {
+			return out, true
+		}
+		return "", true
 	}
 	return v, changed
 }

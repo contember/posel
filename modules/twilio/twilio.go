@@ -79,6 +79,9 @@ func (v *VoiceToken) Serve(w http.ResponseWriter, r *http.Request, d *core.Decis
 	if err != nil {
 		return core.FailBeforeSend("signing")
 	}
+	if r.Context().Err() != nil {
+		return core.FailBeforeSend(core.CutReason(r.Context()))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	return json.NewEncoder(w).Encode(map[string]string{"token": token, "identity": identity, "expiresAt": expires.UTC().Format(time.RFC3339)})

@@ -20,6 +20,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/exec"
@@ -413,6 +415,9 @@ func (w *world) start(o options) *posel {
 	w.t.Cleanup(func() {
 		p.stop()
 		w.saw(p.log.String())
+		if strings.Contains(p.log.String(), "DATA RACE") {
+			w.t.Errorf("a data race in %s", o.name)
+		}
 		if w.t.Failed() {
 			w.t.Logf("log of %s:\n%s", o.name, tail(p.log.String(), 6000))
 		}
@@ -550,7 +555,13 @@ func (p *posel) request(a ask) *http.Request {
 func (p *posel) call(a ask) answer {
 	c := p.client(a.certificate)
 	defer c.CloseIdleConnections()
-	res, err := c.Do(p.request(a))
+	req := p.request(a)
+	// An interim answer is an answer too.
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{Got1xxResponse: func(_ int, h textproto.MIMEHeader) error {
+		p.w.saw(fmt.Sprint(h))
+		return nil
+	}}))
+	res, err := c.Do(req)
 	if err != nil {
 		return answer{err: err}
 	}

@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -53,7 +52,7 @@ func (c *Client) provision(ctx caddy.Context) error {
 	if c.ClientID == "" || c.Purpose == "" || len(c.SealKeys) == 0 {
 		return errors.New("clientId, purpose and sealKeys are required")
 	}
-	if u, err := url.Parse(c.TokenURL); err != nil {
+	if u, err := core.ParseEndpoint(c.TokenURL); err != nil {
 		return err
 	} else if err := c.app.Network.CheckOrigin(u.Scheme + "://" + u.Host); err != nil {
 		return err
@@ -98,7 +97,7 @@ func (c *Client) aead(ctx context.Context, key *core.Secret) (cipher.AEAD, error
 
 // binding ties a sealed credential to who may use it and for which account.
 func (c *Client) binding(d *core.Decision) []byte {
-	raw, _ := json.Marshal([]string{"posel-sealed-v1", c.Purpose, d.Principal, d.Subject})
+	raw, _ := json.Marshal([]string{"posel-sealed-v1", c.Purpose, c.ClientID, d.Principal, d.Subject})
 	return raw
 }
 
@@ -137,7 +136,14 @@ func (Connect) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{ID: "posel.endpoint.oauth2_connect", New: func() caddy.Module { return new(Connect) }}
 }
 
-func (c *Connect) Provision(ctx caddy.Context) error { return c.provision(ctx) }
+func (c *Connect) Provision(ctx caddy.Context) error {
+	if c.RevokeURL != "" {
+		if _, err := core.ParseEndpoint(c.RevokeURL); err != nil {
+			return err
+		}
+	}
+	return c.provision(ctx)
+}
 
 func (c *Connect) Serve(w http.ResponseWriter, r *http.Request, d *core.Decision) error {
 	if d.Subject == "" {
@@ -161,29 +167,29 @@ func (c *Connect) Serve(w http.ResponseWriter, r *http.Request, d *core.Decision
 		return core.FailBeforeSend("internal")
 	}
 	doc, err := token.FetchJSON(r.Context(), c.app, req)
-	if f := (*core.Failure)(nil); errors.As(err, &f) && f.Reason != "token-refused" {
+	if err != nil {
 		// Here the exchange is the operation itself, and a code works once.
-		return core.FailAfterSend(f.Reason)
-	} else if err != nil {
-		return err
+		return core.FailAfterSend(core.AsFailure(err).Reason)
 	}
-	var refresh, idToken, scope string
+	var refresh, idToken string
 	if json.Unmarshal(doc["refresh_token"], &refresh) != nil || refresh == "" {
 		return core.FailAfterSend("no-refresh-token")
 	}
-	_ = json.Unmarshal(doc["scope"], &scope)
 	_ = json.Unmarshal(doc["id_token"], &idToken)
 	// The account is what the vendor says, not what the application asked for: otherwise a credential of one mailbox
 	// could be sealed under the name of another. The token came straight from the vendor over TLS, so OpenID Connect
 	// lets the client skip its signature.
 	if !strings.EqualFold(emailOf(idToken, c.ClientID), d.Subject) {
-		return core.RefuseStatus("subject-mismatch", http.StatusForbidden)
+		return core.FailAfterSend("subject-mismatch")
 	}
 	sealed, err := c.seal(r.Context(), d, refresh)
 	if err != nil {
 		return core.FailAfterSend("seal-failed")
 	}
-	return writeJSON(w, map[string]string{"credential": sealed, "scope": scope})
+	if r.Context().Err() != nil {
+		return core.FailAfterSend(core.CutReason(r.Context()))
+	}
+	return writeJSON(w, map[string]string{"credential": sealed})
 }
 
 func emailOf(idToken, clientID string) string {
@@ -240,8 +246,7 @@ func (s *Sealed) Provision(ctx caddy.Context) error { return s.provision(ctx) }
 func (s *Sealed) Owns() ([]string, []string) { return []string{"Authorization"}, nil }
 
 func (s *Sealed) key(d *core.Decision, secret string) string {
-	sum := sha256.Sum256([]byte(s.TokenURL + "\x00" + secret + "\x00" + string(s.binding(d)) + "\x00" + d.Sealed))
-	return string(sum[:])
+	return core.TokenKey("mailbox", s.TokenURL, secret, string(s.binding(d)), d.Sealed)
 }
 
 func (s *Sealed) Apply(ctx context.Context, call *core.Call) error {

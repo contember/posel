@@ -47,8 +47,6 @@ type Controller struct {
 	store *Store
 	log   *zap.Logger
 
-	// changes makes check, store and activation of one change a single step.
-	changes  sync.Mutex
 	mu       sync.Mutex
 	replicas map[string]*ReplicaStatus
 	// refreshes counts operators' requests per upstream, so each replica repeats every request once.
@@ -73,6 +71,9 @@ func (c *Controller) Provision(ctx caddy.Context) error {
 		return err
 	}
 	for who, roles := range c.Roles {
+		if strings.HasSuffix(who, "/*") && !slices.Equal(roles, []string{ReplicaRole}) {
+			return fmt.Errorf("%s: only replicas may be named by a pattern", who)
+		}
 		for _, r := range roles {
 			if !slices.Contains([]string{Viewer, Operator, Deployer, Auditor, ReplicaRole}, r) {
 				return fmt.Errorf("%s: unknown role %q", who, r)
@@ -99,6 +100,9 @@ func (c *Controller) Cleanup() error {
 // binary cannot run the stored revision.
 func (c *Controller) Run(app *core.App) error {
 	c.app = app
+	c.store.changes.Lock()
+	defer c.store.changes.Unlock()
+	c.store.live[app] = true
 	if err := c.publish(); err != nil {
 		return err
 	}
@@ -116,7 +120,16 @@ func (c *Controller) Run(app *core.App) error {
 	return nil
 }
 
-func (c *Controller) Stop() {}
+func (c *Controller) Stop() {
+	c.store.changes.Lock()
+	defer c.store.changes.Unlock()
+	delete(c.store.live, c.app)
+}
+
+// has checks a role. Replicas come and go, so theirs may be given to `…/*`, one part of a path.
+func (c *Controller) has(who, role string) bool {
+	return slices.Contains(c.Roles[who], role) || slices.Contains(c.Roles[who[:strings.LastIndex(who, "/")+1]+"*"], role)
+}
 
 func (c *Controller) publish() error {
 	list, _, err := c.store.Suspensions()
@@ -141,8 +154,8 @@ type applied struct {
 }
 
 func (c *Controller) apply(spec *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	c.store.changes.Lock()
+	defer c.store.changes.Unlock()
 	active := c.store.Active()
 	current, err := c.store.SpecOf(active)
 	if err != nil {
@@ -166,8 +179,11 @@ func (c *Controller) apply(spec *core.Spec, expected int, by string, rollbackOf 
 	if err != nil {
 		return nil, err
 	}
-	if err := c.app.Activate(spec, r.ID); err != nil {
-		return nil, &problem{http.StatusInternalServerError, "stored, but not active here: " + err.Error()}
+	// This request may have started before a reload that has replaced its app.
+	for app := range c.store.live {
+		if err := app.Activate(spec, r.ID); err != nil {
+			return nil, &problem{http.StatusInternalServerError, "stored, but not active here: " + err.Error()}
+		}
 	}
 	return &applied{Revision: r.ID, Changes: Diff(current, spec)}, nil
 }
@@ -183,8 +199,8 @@ func (c *Controller) suspend(q suspendRequest, by string) (*core.Suspension, err
 	if q.Reason == "" || !slices.Contains([]string{"upstream", "principal", "grant"}, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	c.store.changes.Lock()
+	defer c.store.changes.Unlock()
 	x := core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}
 	if q.Expires > 0 {
 		t := x.At.Add(time.Duration(q.Expires))
@@ -194,8 +210,8 @@ func (c *Controller) suspend(q suspendRequest, by string) (*core.Suspension, err
 	if err != nil {
 		// A stop must work even when the stored spec cannot be read.
 		c.log.Error("suspending without the spec", zap.Error(err))
-	} else if q.Kind == "upstream" && spec.Upstreams[q.Target] != nil {
-		x.Origin = spec.Upstreams[q.Target].Origin
+	} else {
+		x.Describe(spec)
 	}
 	if err := c.store.Suspend(x); err != nil {
 		return nil, err
@@ -204,8 +220,8 @@ func (c *Controller) suspend(q suspendRequest, by string) (*core.Suspension, err
 }
 
 func (c *Controller) resume(id, by string) error {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	c.store.changes.Lock()
+	defer c.store.changes.Unlock()
 	if err := c.store.Resume(id, by); errors.Is(err, errNoSuspension) {
 		return &problem{http.StatusNotFound, err.Error()}
 	} else if err != nil {
@@ -462,13 +478,13 @@ var routes = map[string]route{
 		return out, a.c.store.Audit(AuditRecord{Actor: by, Action: "refresh", Target: "upstream/" + q.Upstream, Result: "ok"})
 	}},
 	"GET /v1/audit": {Auditor, func(a *API, _ *http.Request, _ string) (any, error) { return a.c.store.AuditLog() }},
-	"POST /v1/sync": {ReplicaRole, func(a *API, r *http.Request, _ string) (any, error) {
+	"POST /v1/sync": {ReplicaRole, func(a *API, r *http.Request, by string) (any, error) {
 		var q Report
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
 		}
-		if q.Instance == "" {
-			return nil, &problem{http.StatusBadRequest, "instance is required"}
+		if by[strings.LastIndex(by, "/")+1:] != q.Instance || q.Instance == "" {
+			return nil, &problem{http.StatusForbidden, "a replica reports under the last part of its certificate's URI only"}
 		}
 		return a.c.sync(q)
 	}},
@@ -524,7 +540,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Hand
 	mux := http.NewServeMux()
 	for pattern, rt := range routes {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if !slices.Contains(a.c.Roles[by], rt.role) {
+			if !a.c.has(by, rt.role) {
 				_ = a.c.store.Audit(AuditRecord{Actor: by, Action: pattern, Result: "forbidden"})
 				reply(w, http.StatusForbidden, map[string]string{"error": "the role " + rt.role + " is required"})
 				return

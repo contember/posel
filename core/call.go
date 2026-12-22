@@ -26,11 +26,15 @@ type Decision struct {
 	// Sealed is the value of X-Posel-Credential.
 	Sealed string
 
-	stream   bool
-	origin   string
-	sentAt   time.Time
-	answerMs int64
-	masked   bool
+	stream bool
+	origin string
+	// place, identities and pattern say what was used, whatever the spec calls it.
+	place      string
+	identities []Identity
+	pattern    string
+	sentAt     time.Time
+	answerMs   int64
+	masked     bool
 }
 
 // Origin is the vendor's `https://host[:port]`.

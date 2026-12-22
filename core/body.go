@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -17,6 +19,11 @@ type Document struct {
 	// Operation is set by formats that carry the operation in the body.
 	Operation string
 	Fields    []Field
+}
+
+// has says whether the body has a field of this name, in any case.
+func (d *Document) has(name string) bool {
+	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(f.Path, name) })
 }
 
 func (d *Document) Value(path string) string {
@@ -102,19 +109,16 @@ func FlattenJSON(data []byte) ([]Field, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var out []Field
-	if err := flatten(dec, "", 0, &out); err != nil {
+	if err := flatten(dec, "", "", 0, &out); err != nil {
 		return nil, err
 	}
-	if dec.More() {
-		return nil, errors.New("data after the document")
-	}
-	if _, err := dec.Token(); err == nil {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("data after the document")
 	}
 	return out, nil
 }
 
-func flatten(dec *json.Decoder, path string, depth int, out *[]Field) error {
+func flatten(dec *json.Decoder, path, at string, depth int, out *[]Field) error {
 	if depth > maxJSONDepth {
 		return errors.New("nested too deeply")
 	}
@@ -126,9 +130,9 @@ func flatten(dec *json.Decoder, path string, depth int, out *[]Field) error {
 	case json.Delim:
 		empty := true
 		seen := map[string]bool{}
-		for dec.More() {
+		for n := 0; dec.More(); n++ {
 			empty = false
-			child := path + "[]"
+			child, childAt := path+"[]", fmt.Sprintf("%s[%d]", at, n)
 			if v == '{' {
 				keyTok, err := dec.Token()
 				if err != nil {
@@ -143,12 +147,12 @@ func flatten(dec *json.Decoder, path string, depth int, out *[]Field) error {
 				} else {
 					seen[fold] = true
 				}
-				child = key
+				child, childAt = key, key
 				if path != "" {
-					child = path + "." + key
+					child, childAt = path+"."+key, at+"."+key
 				}
 			}
-			if err := flatten(dec, child, depth+1, out); err != nil {
+			if err := flatten(dec, child, childAt, depth+1, out); err != nil {
 				return err
 			}
 		}
@@ -156,20 +160,20 @@ func flatten(dec *json.Decoder, path string, depth int, out *[]Field) error {
 			return err
 		}
 		if empty {
-			*out = append(*out, Field{Path: path, Kind: Empty})
+			*out = append(*out, Field{Path: path, At: at, Kind: Empty})
 		}
 	case string:
 		// Go replaces an unpaired surrogate; another parser may keep it.
 		if strings.ContainsRune(v, utf8.RuneError) {
 			return errors.New("broken Unicode")
 		}
-		*out = append(*out, Field{Path: path, Value: v, Kind: String})
+		*out = append(*out, Field{Path: path, At: at, Value: v, Kind: String})
 	case json.Number:
-		*out = append(*out, Field{Path: path, Value: v.String(), Kind: Number})
+		*out = append(*out, Field{Path: path, At: at, Value: v.String(), Kind: Number})
 	case bool:
-		*out = append(*out, Field{Path: path, Value: fmt.Sprint(v), Kind: Bool})
+		*out = append(*out, Field{Path: path, At: at, Value: fmt.Sprint(v), Kind: Bool})
 	case nil:
-		*out = append(*out, Field{Path: path, Kind: Null})
+		*out = append(*out, Field{Path: path, At: at, Kind: Null})
 	}
 	return nil
 }

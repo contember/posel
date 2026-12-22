@@ -78,6 +78,14 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" || r.ProtoMajor > 2 {
 		return Refuse("protocol-refused")
 	}
+	// A header named in Connection would be judged here and dropped on the way.
+	for _, line := range r.Header.Values("Connection") {
+		for _, name := range strings.Split(line, ",") {
+			if n := strings.ToLower(strings.TrimSpace(name)); n != "" && n != "close" && n != "keep-alive" {
+				return Refuse("protocol-refused")
+			}
+		}
+	}
 	target, f := ParseTarget(r.RequestURI)
 	if f != nil {
 		return f
@@ -89,8 +97,8 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 	}
 	d.Upstream = name
 	u := s.upstreams[name]
-	d.origin = u.Origin
-	if d.Principal, f = s.identify(r); f != nil {
+	d.origin, d.place = u.Origin, u.place()
+	if d.Principal, d.identities, f = s.identify(r); f != nil {
 		return f
 	}
 	if len(r.Header.Values(HeaderSubject)) > 1 || len(r.Header.Values(HeaderCredential)) > 1 {
@@ -112,7 +120,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 	if len(names) == 0 {
 		return Refuse(miss.Reason)
 	}
-	if f := h.app.blocked(d); f != nil {
+	if f := h.app.brake.check(d); f != nil {
 		return f
 	}
 	d.Grant = names[0]
@@ -136,11 +144,12 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 			r.Body, d.stream = &limitedBody{ReadCloser: body, left: limit}, true
 		}
 	}
-	ctx, done := h.app.track(r.Context(), d)
+	d.pattern = s.Spec.Grants[d.Grant].Path
+	ctx, done := h.app.brake.track(r.Context(), d)
 	defer done()
 	r = r.WithContext(ctx)
 	// Judged again with the grant known: a suspension may name the grant.
-	if f := h.app.blocked(d); f != nil {
+	if f := h.app.brake.check(d); f != nil {
 		return f
 	}
 	if u.endpoint != nil {
@@ -156,7 +165,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 }
 
 func (h *Handler) readBody(s *Snapshot, u *builtUpstream, names []string, header http.Header, body io.Reader, d *Decision) (string, *Failure) {
-	if header.Get("Content-Encoding") != "" || len(header.Values("Content-Type")) != 1 {
+	if len(header.Values("Content-Encoding")) > 0 || len(header.Values("Content-Type")) != 1 {
 		return "", RefuseStatus("body-unreadable", http.StatusBadRequest)
 	}
 	limit := u.MaxBody
@@ -173,6 +182,12 @@ func (h *Handler) readBody(s *Snapshot, u *builtUpstream, names []string, header
 	doc, err := u.format.Read(header.Get("Content-Type"), raw)
 	if err != nil {
 		return "", RefuseStatus("body-unreadable", http.StatusBadRequest)
+	}
+	// Some servers merge the query with the body and let one win.
+	for _, p := range d.Target.Query {
+		if doc.has(p.Name) {
+			return "", Refuse("query-refused")
+		}
 	}
 	var judged []string
 	for _, n := range names {

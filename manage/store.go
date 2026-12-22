@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -13,7 +14,13 @@ import (
 )
 
 // Store keeps revisions, suspensions and the audit in one file. A change and its audit record are one transaction.
-type Store struct{ db *bbolt.DB }
+type Store struct {
+	db *bbolt.DB
+	// changes makes check, store and activation of one change a single step. It is here and not in the controller,
+	// because during a reload two controllers share one store.
+	changes sync.Mutex
+	live    map[*core.App]bool
+}
 
 var (
 	bRevisions   = []byte("revisions")
@@ -61,7 +68,7 @@ func OpenStore(path string) (*Store, error) {
 		}
 		return nil
 	})
-	return &Store{db}, err
+	return &Store{db: db, live: map[*core.App]bool{}}, err
 }
 
 // Destruct closes the file when the last user is gone.

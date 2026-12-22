@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"html"
@@ -12,16 +13,13 @@ import (
 	"strings"
 )
 
-// minMasked keeps short values such as a user name from punching holes into ordinary text.
-const minMasked = 8
-
 var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
 
 // maskPatterns lists the spellings in which a server may echo a value it received.
 func maskPatterns(secrets []string) [][]byte {
 	var out [][]byte
 	for _, s := range secrets {
-		if len(s) < minMasked {
+		if s == "" {
 			continue
 		}
 		quoted, err := json.Marshal(s)
@@ -62,6 +60,8 @@ func maskBytes(data []byte, patterns [][]byte) (found bool) {
 	return found
 }
 
+var errAnswerBroken = errors.New("the vendor's answer broke off")
+
 // maskReader masks a stream. It holds back only bytes that may be the start of a pattern, so events of a stream pass
 // at once.
 type maskReader struct {
@@ -85,6 +85,10 @@ func (m *maskReader) Read(p []byte) (int, error) {
 		}
 		n, err := m.src.Read(m.buf)
 		m.err = err
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+			// Go's text may quote what the vendor sent, and reverse_proxy logs it.
+			m.err = errAnswerBroken
+		}
 		data := append(m.held, m.buf[:n]...)
 		if maskBytes(data, m.patterns) {
 			m.onFound()

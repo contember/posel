@@ -11,13 +11,15 @@ const maxTargetLength = 16 << 10
 // Param is one decoded query or form parameter.
 type Param struct{ Name, Value string }
 
-// Target is a request target in the one spelling Posel accepts. Raw is what the vendor receives, byte for byte, so
+// Target is a request target in a canonical spelling. Only punctuation inside a parameter may be escaped or not, as
+// clients differ there; rules see it decoded. Raw is what the vendor receives, byte for byte, so
 // the rule and the vendor cannot read two different paths.
 type Target struct {
 	Raw      string
 	Path     string
 	RawQuery string
 	Segments []string
+	raw      []string
 	Query    []Param
 }
 
@@ -31,6 +33,7 @@ func ParseTarget(raw string) (*Target, *Failure) {
 	path, query, hasQuery := strings.Cut(raw, "?")
 	t := &Target{Raw: raw, Path: path, RawQuery: query}
 	parts := strings.Split(path[1:], "/")
+	t.raw = parts
 	for i, part := range parts {
 		if part == "" && (i != len(parts)-1) {
 			return nil, bad

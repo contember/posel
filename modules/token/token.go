@@ -4,10 +4,8 @@ package token
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -38,16 +36,18 @@ type Exchange struct {
 
 	app     *core.App
 	secrets []*core.Secret
+	config  string
 }
 
-func (e *Exchange) provision(ctx caddy.Context, refs ...string) error {
+// provision takes the whole module as part of the cache key: two scopes of one key are two tokens.
+func (e *Exchange) provision(ctx caddy.Context, module caddy.Module, refs ...string) error {
 	var err error
 	if e.app, err = core.FromContext(ctx); err != nil {
 		return err
 	}
-	u, err := url.Parse(e.URL)
-	if err != nil || u.RawQuery != "" || u.User != nil {
-		return errors.New("url must be a plain https address")
+	u, err := core.ParseEndpoint(e.URL)
+	if err != nil {
+		return err
 	}
 	if err := e.app.Network.CheckOrigin(u.Scheme + "://" + u.Host); err != nil {
 		return err
@@ -58,6 +58,11 @@ func (e *Exchange) provision(ctx caddy.Context, refs ...string) error {
 	if e.ExpiresField == "" {
 		e.ExpiresField = "expires_in"
 	}
+	config, err := json.Marshal(module)
+	if err != nil {
+		return err
+	}
+	e.config = string(module.CaddyModule().ID) + string(config)
 	for _, r := range refs {
 		s, err := e.app.Secrets.Open(r)
 		if err != nil {
@@ -79,9 +84,8 @@ func (e *Exchange) Owns() ([]string, []string) { return []string{"Authorization"
 
 // apply gets the token for these secret values. The cache key is a hash of them, so a rotated credential never uses a
 // token of the old one.
-func (e *Exchange) apply(ctx context.Context, call *core.Call, values []string, request func() (*http.Request, error)) error {
-	key := cacheKey(append([]string{e.URL}, values...)...)
-	token, err := e.app.Tokens.Get(ctx, key, func(ctx context.Context) (core.Token, error) {
+func (e *Exchange) apply(ctx context.Context, call *core.Call, values, sensitive []string, request func() (*http.Request, error)) error {
+	token, err := e.app.Tokens.Get(ctx, e.key(values), func(ctx context.Context) (core.Token, error) {
 		req, err := request()
 		if err != nil {
 			return core.Token{}, core.FailBeforeSend("token-request")
@@ -91,13 +95,13 @@ func (e *Exchange) apply(ctx context.Context, call *core.Call, values []string, 
 	if err != nil {
 		return err
 	}
-	call.SetHeader("Authorization", "Bearer "+token, append(values, token)...)
+	call.SetHeader("Authorization", "Bearer "+token, append(sensitive, token)...)
 	return nil
 }
 
 func (e *Exchange) drop(call *core.Call, values []string) {
 	token := strings.TrimPrefix(call.Header.Get("Authorization"), "Bearer ")
-	e.app.Tokens.Drop(cacheKey(append([]string{e.URL}, values...)...), token)
+	e.app.Tokens.Drop(e.key(values), token)
 }
 
 // Rejected forgets the token after a 401. The call itself is not repeated.
@@ -107,12 +111,8 @@ func (e *Exchange) Rejected(call *core.Call) {
 	}
 }
 
-func cacheKey(parts ...string) string {
-	h := sha256.New()
-	for _, p := range parts {
-		fmt.Fprintf(h, "%d:%s", len(p), p)
-	}
-	return string(h.Sum(nil))
+func (e *Exchange) key(values []string) string {
+	return core.TokenKey(append([]string{e.config}, values...)...)
 }
 
 // Fetch runs one exchange. Whatever goes wrong here, the vendor has not seen the caller's operation.
@@ -188,7 +188,7 @@ func (j *JSONLogin) Provision(ctx caddy.Context) error {
 	if j.PasswordField == "" {
 		j.PasswordField = "password"
 	}
-	return j.provision(ctx, j.Username, j.Password)
+	return j.provision(ctx, j, j.Username, j.Password)
 }
 
 func (j *JSONLogin) Apply(ctx context.Context, call *core.Call) error {
@@ -196,7 +196,7 @@ func (j *JSONLogin) Apply(ctx context.Context, call *core.Call) error {
 	if err != nil {
 		return err
 	}
-	return j.apply(ctx, call, v, func() (*http.Request, error) {
+	return j.apply(ctx, call, v, v[1:], func() (*http.Request, error) {
 		body, err := json.Marshal(map[string]string{j.UsernameField: v[0], j.PasswordField: v[1]})
 		if err != nil {
 			return nil, err
@@ -226,7 +226,7 @@ func (r *Refresh) Provision(ctx caddy.Context) error {
 	if r.ClientSecret != "" {
 		refs = append(refs, r.ClientSecret)
 	}
-	return r.provision(ctx, refs...)
+	return r.provision(ctx, r, refs...)
 }
 
 func (r *Refresh) Apply(ctx context.Context, call *core.Call) error {
@@ -234,7 +234,7 @@ func (r *Refresh) Apply(ctx context.Context, call *core.Call) error {
 	if err != nil {
 		return err
 	}
-	return r.apply(ctx, call, v, func() (*http.Request, error) {
+	return r.apply(ctx, call, v, v, func() (*http.Request, error) {
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {v[0]}}
 		if r.ClientID != "" {
 			form.Set("client_id", r.ClientID)
@@ -267,7 +267,7 @@ func (j *JWTBearer) Provision(ctx caddy.Context) error {
 	if j.Audience == "" {
 		j.Audience = j.URL
 	}
-	return j.provision(ctx, j.Key)
+	return j.provision(ctx, j, j.Key)
 }
 
 func (j *JWTBearer) Apply(ctx context.Context, call *core.Call) error {
@@ -275,7 +275,7 @@ func (j *JWTBearer) Apply(ctx context.Context, call *core.Call) error {
 	if err != nil {
 		return err
 	}
-	return j.apply(ctx, call, v, func() (*http.Request, error) {
+	return j.apply(ctx, call, v, v, func() (*http.Request, error) {
 		key, err := pemutil.ParseKey([]byte(v[0]))
 		if err != nil {
 			return nil, err

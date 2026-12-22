@@ -51,6 +51,8 @@ type Upstream struct {
 	MaxBody        int64           `json:"maxBody,omitempty"`
 	AnswerTimeout  caddy.Duration  `json:"answerTimeout,omitempty"`
 	PassSetCookies bool            `json:"passSetCookies,omitempty"`
+	// PassHeaders names further headers of the caller that the vendor may get.
+	PassHeaders []string `json:"passHeaders,omitempty"`
 }
 
 type UpstreamTLS struct {
@@ -231,6 +233,27 @@ func ParseOrigin(origin string) (*url.URL, error) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.String() != "https://"+u.Host || strings.ToLower(u.Host) != u.Host || u.User != nil {
 		return nil, fmt.Errorf("origin %q must be https://host[:port]", origin)
 	}
+	// One vendor has one spelling, or a suspension could be left by another.
+	if u.Port() == "443" || strings.HasSuffix(u.Hostname(), ".") || strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("origin %q: leave out the default port and a trailing dot", origin)
+	}
+	return u, nil
+}
+
+// place is what a suspension remembers of the upstream: where it leads, or where a module here answers.
+func (u *Upstream) place() string {
+	if u.Origin != "" {
+		return u.Origin
+	}
+	return "here:" + strings.Join(slices.Sorted(slices.Values(u.Hosts)), ",")
+}
+
+// ParseEndpoint accepts a plain address of a token endpoint. A query could hide a credential in the spec.
+func ParseEndpoint(address string) (*url.URL, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
+		return nil, errors.New("an endpoint must be a plain https address without a query")
+	}
 	return u, nil
 }
 
@@ -272,11 +295,11 @@ func (g *Grant) prepare(u *Upstream) error {
 			g.path = append(g.path, pathSegment{param: m[1]})
 			continue
 		}
-		literal, ok := decodeSegment(part)
-		if !ok || literal == "." || literal == ".." || strings.ContainsAny(part, "{}") || part == "" && i != len(parts)-1 {
+		decoded, ok := decodeSegment(part)
+		if !ok || decoded == "." || decoded == ".." || strings.ContainsAny(part, "{}") || part == "" && i != len(parts)-1 {
 			return fmt.Errorf("path segment %q is not canonical", part)
 		}
-		g.path = append(g.path, pathSegment{literal: literal})
+		g.path = append(g.path, pathSegment{literal: part})
 	}
 	for name := range g.Params {
 		if !used[name] {
@@ -305,7 +328,7 @@ func (g *Grant) matchPath(t *Target) bool {
 	for i, want := range g.path {
 		got := t.Segments[i]
 		if want.param == "" {
-			if got != want.literal {
+			if t.raw[i] != want.literal {
 				return false
 			}
 			continue

@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,6 +16,15 @@ type Tokens struct {
 	flight singleflight.Group
 	mu     sync.Mutex
 	cached map[string]Token
+}
+
+// TokenKey hashes everything that shapes a token: the exchange with its whole configuration and the credentials.
+func TokenKey(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s", len(p), p)
+	}
+	return string(h.Sum(nil))
 }
 
 type Token struct {
@@ -61,7 +72,7 @@ func (t *Tokens) Get(ctx context.Context, key string, exchange func(context.Cont
 		}
 		return r.Val.(Token).Value, nil
 	case <-ctx.Done():
-		return "", FailBeforeSend(cutReason(ctx))
+		return "", FailBeforeSend(CutReason(ctx))
 	}
 }
 

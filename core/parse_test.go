@@ -39,13 +39,16 @@ func FuzzParseTarget(f *testing.F) {
 
 // An accepted JSON body has the leaves that Go's own decoder sees.
 func FuzzFlattenJSON(f *testing.F) {
-	for _, s := range []string{`{"a":1}`, `{"a":{"b":[1,"x",null]}}`, `{"a":1,"A":2}`, `[]`, `{"a":1}{}`, `{"a.b":1}`, `"\ud800"`} {
+	for _, s := range []string{`{"a":1}`, `{"a":{"b":[1,"x",null]}}`, `{"a":1,"A":2}`, `[]`, `{"a":1}{}`, `{"a":1}}{"a":9}`, `{"a":1}]`, `{"a.b":1}`, `"\ud800"`} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		fields, err := FlattenJSON(raw)
 		if err != nil {
 			return
+		}
+		if !json.Valid(raw) {
+			t.Fatalf("accepted %q, which is not one JSON document", raw)
 		}
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
@@ -123,6 +126,34 @@ func TestRules(t *testing.T) {
 		}
 		if got := c.rule.allows(c.field); got != c.want {
 			t.Errorf("%+v with %+v: %v", c.rule, c.field, got)
+		}
+	}
+}
+
+func TestRulesOnStructure(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"every element is complete", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":2,"tags":["y"]}]}`, ""},
+		{"one element lacks a field", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","tags":["y"]}]}`, "lines[].n"},
+		{"one element lacks an array", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":1}]}`, "lines[].tags[]"},
+		{"the narrower subtree decides", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"pay":{"amount":1000}}}`, "data.pay.amount"},
+	} {
+		limit := json.Number("100")
+		rules := Rules{"lines[].sku": {}, "lines[].n": {}, "lines[].tags[]": {}, "data.**": {}, "data.pay.**": {Max: &limit}}
+		if err := rules.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		fields, err := FlattenJSON([]byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 50 {
+			if got := rules.check(fields); got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
+			}
 		}
 	}
 }

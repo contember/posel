@@ -23,7 +23,9 @@ const (
 
 // Field is one leaf of a request body under its full path, e.g. `totalPrice.amount` or `to[]`.
 type Field struct {
-	Path  string
+	Path string
+	// At is the path with the positions in arrays, e.g. `lines[2].sku`. Empty where there are no arrays.
+	At    string
 	Value string
 	Kind  Kind
 }
@@ -147,13 +149,16 @@ func (rs Rules) find(path string) *Rule {
 	if r, ok := rs[path]; ok {
 		return r
 	}
+	// The most specific subtree decides.
+	var found *Rule
+	longest := -1
 	for name, r := range rs {
 		prefix, ok := strings.CutSuffix(name, ".**")
-		if ok && (path == prefix || strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[]")) {
-			return r
+		if ok && len(prefix) > longest && (path == prefix || strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[]")) {
+			found, longest = r, len(prefix)
 		}
 	}
-	return nil
+	return found
 }
 
 // check returns the name of the first field that breaks the rules, or "".
@@ -171,11 +176,45 @@ func (rs Rules) check(fields []Field) string {
 		}
 	}
 	for name, r := range rs {
-		if !r.Optional && !strings.HasSuffix(name, ".**") && seen[name] == 0 {
+		if !r.Optional && !strings.HasSuffix(name, ".**") && (seen[name] == 0 || missingInElement(name, fields)) {
 			return name
 		}
 	}
 	return ""
+}
+
+// missingInElement finds an array element without a field that every element must have.
+func missingInElement(name string, fields []Field) bool {
+	for level := 1; level <= strings.Count(name, "[]"); level++ {
+		has := map[string]bool{}
+		for _, f := range fields {
+			if element, ok := elementAt(f.At, name, f.Path, level); ok {
+				has[element] = has[element] || f.Path == name
+			}
+		}
+		for _, ok := range has {
+			if !ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// elementAt is the array element a field lies in, counted level brackets deep, if it is on the way to name.
+func elementAt(at, name, path string, level int) (string, bool) {
+	prefix, concrete := 0, 0
+	for range level {
+		i, j := strings.Index(name[prefix:], "[]"), strings.Index(at[concrete:], "]")
+		if i < 0 || j < 0 {
+			return "", false
+		}
+		prefix, concrete = prefix+i+2, concrete+j+1
+	}
+	if !strings.HasPrefix(path, name[:prefix]) {
+		return "", false
+	}
+	return at[:concrete], true
 }
 
 func orRoot(path string) string {

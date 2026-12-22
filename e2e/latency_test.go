@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"crypto/tls"
 	"net/http"
 	"os"
 	"slices"
@@ -31,6 +32,7 @@ func TestLatency(t *testing.T) {
 		return all[len(all)/2], all[len(all)*99/100]
 	}
 	direct := v.Client()
+	direct.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // only the time matters here
 	m, q := measure(direct, func() *http.Request { return must(http.NewRequest("GET", v.URL+"/v1/1", nil)) })
 	t.Logf("direct:            median %s, p99 %s", m, q)
 	c, token := p.client(nil), "Bearer "+w.identityToken(nil)

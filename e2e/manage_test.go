@@ -31,13 +31,13 @@ controller:
     %soperator: [viewer, operator]
     %sdeployer: [viewer, deployer]
     %sauditor: [auditor]
-    spiffe://example.org/posel/replica: [replica]
+    spiffe://example.org/posel/replica/*: [replica]
 `, o.manage, w.path("posel.crt"), w.path("posel.key"), w.path("admins.pem"), w.path("state.db"), people, people, people, people)
 	return w.start(o)
 }
 
 func (w *world) replica(controller *posel, o options, stale string) *posel {
-	id := w.admins.issue(time.Hour, "spiffe://example.org/posel/replica")
+	id := w.admins.issue(time.Hour, "spiffe://example.org/posel/replica/"+o.name)
 	o.management = fmt.Sprintf(`replica:
   instance: %s
   controller: https://%s
@@ -46,7 +46,7 @@ func (w *world) replica(controller *posel, o options, stale string) *posel {
   ca: %s
   poll: 100ms
   maxStaleness: %s
-`, o.name, "localhost:"+port(controller.manage), w.file("replica.crt", id.cert), w.file("replica.key", id.key), w.path("servers.pem"), stale)
+`, o.name, "localhost:"+port(controller.manage), w.file(o.name+".mgmt.crt", id.cert), w.file(o.name+".mgmt.key", id.key), w.path("servers.pem"), stale)
 	return w.start(o)
 }
 
@@ -127,25 +127,26 @@ func TestSpecIsStrict(t *testing.T) {
 	p := w.controller(options{})
 	p.ok("deployer", "validate", "-f", w.file("good.yaml", good))
 	for name, c := range map[string]struct{ from, to, want string }{
-		"unknown field":          {"method: GET,", "method: GET, metod: GET,", "metod"},
-		"unknown field in rule":  {"{max: 10}", "{max: 10, maximum: 5}", "maximum"},
-		"unknown field, module":  {`token: "file://shop"`, `token: "file://shop", tokn: x`, "tokn"},
-		"unknown module":         {"module: bearer", "module: bearerr", "bearerr"},
-		"literal secret":         {"file://shop", "abc", "reference"},
-		"unknown provider":       {"file://shop", "vault://shop", "vault"},
-		"repeated key":           {"  read:", "  refund: {}\n  read:", "already defined"},
-		"unknown principal":      {"principal: web, upstream: shop, method: GET", "principal: wob, upstream: shop, method: GET", "wob"},
-		"plain http":             {"https://shop", "http://shop", "https"},
-		"target not allowed":     {"https://shop.example.com", "https://shop.example.org", "allows"},
-		"pattern in the method":  {"method: GET", "method: '*'", "method"},
-		"other version":          {"posel/v1", "posel/v2", "apiVersion"},
-		"rule without a format":  {"    body: {module: json}\n", "", "body format"},
-		"limit is not a number":  {"{max: 10}", "{max: lots}", "lots"},
-		"path is not canonical":  {`"/orders/{id}"`, `"/orders/../{id}"`, "canonical"},
-		"two documents":          {"apiVersion", "a: 1\n---\napiVersion", "one document"},
-		"parameter not in path":  {`"/orders/{id}"`, `"/orders/{id}", params: {ip: {}}`, "ip"},
-		"wrong type of a field":  {"method: GET", "method: [GET]", "method"},
-		"principal shares an ID": {"principals:\n", "principals:\n  wab: {identities: [{trust: platform, subject: \"" + roleWeb + "\"}]}\n", "share"},
+		"unknown field":            {"method: GET,", "method: GET, metod: GET,", "metod"},
+		"unknown field in rule":    {"{max: 10}", "{max: 10, maximum: 5}", "maximum"},
+		"unknown field, module":    {`token: "file://shop"`, `token: "file://shop", tokn: x`, "tokn"},
+		"unknown module":           {"module: bearer", "module: bearerr", "bearerr"},
+		"literal secret":           {"file://shop", "abc", "reference"},
+		"unknown provider":         {"file://shop", "vault://shop", "vault"},
+		"repeated key":             {"  read:", "  refund: {}\n  read:", "already defined"},
+		"unknown principal":        {"principal: web, upstream: shop, method: GET", "principal: wob, upstream: shop, method: GET", "wob"},
+		"default port spelled out": {"https://shop.example.com", "https://shop.example.com:443", "default port"},
+		"plain http":               {"https://shop", "http://shop", "https"},
+		"target not allowed":       {"https://shop.example.com", "https://shop.example.org", "allows"},
+		"pattern in the method":    {"method: GET", "method: '*'", "method"},
+		"other version":            {"posel/v1", "posel/v2", "apiVersion"},
+		"rule without a format":    {"    body: {module: json}\n", "", "body format"},
+		"limit is not a number":    {"{max: 10}", "{max: lots}", "lots"},
+		"path is not canonical":    {`"/orders/{id}"`, `"/orders/../{id}"`, "canonical"},
+		"two documents":            {"apiVersion", "a: 1\n---\napiVersion", "one document"},
+		"parameter not in path":    {`"/orders/{id}"`, `"/orders/{id}", params: {ip: {}}`, "ip"},
+		"wrong type of a field":    {"method: GET", "method: [GET]", "method"},
+		"principal shares an ID":   {"principals:\n", "principals:\n  wab: {identities: [{trust: platform, subject: \"" + roleWeb + "\"}]}\n", "share"},
 	} {
 		if !strings.Contains(good, c.from) {
 			t.Fatalf("%s: nothing to change", name)
@@ -328,7 +329,7 @@ func TestSuspensionsSurvive(t *testing.T) {
 	v.expect(t, 2)
 
 	// A stop with an end lifts itself; a grant can be stopped alone.
-	p.ok("operator", "pause", "--grant", "read", "--reason", "short", "--for", "1s")
+	p.ok("operator", "pause", "--grant", "read", "--reason", "short", "--for", "3s")
 	stopped("by grant")
 	p.post(shopHost, "/refunds", `{"amount":1}`).want(t, 200, "answered", "")
 	eventually(t, "the stop ends", func() bool { return p.get(shopHost, "/orders/1").status == 200 })

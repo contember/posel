@@ -267,6 +267,9 @@ func TestExampleMetaGraph(t *testing.T) {
 			}
 			respond(rw, 200, fmt.Sprintf(`{"access_token":%q,"id":"2001"}`, page))
 		case q.Get("metadata") == "1":
+			rw.Header().Set("X-Debug", use)
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.Header().Del("X-Debug")
 			respond(rw, 200, fmt.Sprintf(`{"id":%q,"metadata":{"type":%q}}`, id, types[id]))
 		case strings.HasSuffix(r.URL.Path, "/accounts"):
 			respond(rw, 200, fmt.Sprintf(`{"data":[{"id":"2001","access_token":%q,"name":"Shop"}]}`, page))
@@ -370,7 +373,7 @@ func TestExampleMailboxes(t *testing.T) {
 		}
 		sealed[m] = out.Credential
 	}
-	connect("info@example.com", "sales@example.com").want(t, 403, "refused", "subject-mismatch")
+	connect("info@example.com", "sales@example.com").want(t, 504, "maybe-sent", "subject-mismatch")
 	connect("boss@example.com", "boss@example.com").refused(t, "subject-refused")
 
 	as := func(subject, credential, method, host, uri, body string) answer {

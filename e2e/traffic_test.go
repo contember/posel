@@ -33,6 +33,7 @@ upstreams:
   api:
     origin: https://api.example.com
     answerTimeout: 1s
+    passHeaders: [X-Custom]
     auth: [{module: bearer, token: "file://api"}]
     body: {module: json}
 ` + more + `
@@ -266,7 +267,7 @@ func TestHeaders(t *testing.T) {
 	p := w.start(options{spec: spec})
 	a := p.call(ask{method: "GET", host: apiHost, uri: "/v1/1", header: map[string]string{
 		"X-HTTP-Method-Override": "DELETE", "X_Http_Method_Override": "DELETE", "X-Original-URL": "/admin", "X-Forwarded-For": "1.2.3.4", "X-Forwarded-Host": "x",
-		"Cookie": "a=b", "Proxy-Authorization": "x", "X-Posel-Subject": "", "Accept-Encoding": "gzip", "Traceparent": "00-x", "X-Custom": "kept",
+		"Cookie": "a=b", "Proxy-Authorization": "x", "X-Posel-Subject": "", "Accept-Encoding": "gzip", "Traceparent": "00-x", "X-Custom": "kept", "X-Account": "other",
 	}}).want(t, 200, "answered", "")
 	if !strings.HasPrefix(a.body, "echo ***") || !strings.HasSuffix(a.body, "** end") || a.header.Get("Set-Cookie") != "" || strings.Contains(a.header.Get("X-Debug"), key) {
 		t.Fatalf("got %s %v", a, a.header)
@@ -282,6 +283,7 @@ func TestHeaders(t *testing.T) {
 		t.Fatalf("the vendor got %v", got.Header)
 	}
 	p.call(ask{method: "GET", host: apiHost, uri: "/v1/1", header: map[string]string{"Connection": "Upgrade", "Upgrade": "websocket"}}).refused(t, "protocol-refused")
+	p.call(ask{method: "POST", host: apiHost, uri: "/v1/items", body: `{"a":1}`, header: map[string]string{"Connection": "content-type"}}).refused(t, "protocol-refused")
 	if !strings.Contains(p.log.String(), "a vendor echoed a credential") {
 		t.Error("the echo is not in the log")
 	}

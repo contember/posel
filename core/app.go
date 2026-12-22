@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -45,10 +45,7 @@ type App struct {
 	mu     sync.RWMutex
 	active *Snapshot
 
-	suspensions atomic.Pointer[[]Suspension]
-	// validUntil is when the operators' decisions known here get too old; nil without an external source.
-	running    running
-	validUntil atomic.Pointer[time.Time]
+	brake *brake
 }
 
 // Management brings the spec and the suspensions from a store or from another instance.
@@ -67,6 +64,19 @@ type shared struct {
 func (*shared) Destruct() error { return nil }
 
 var sharedState = caddy.NewUsagePool()
+
+const brakeKey = "brake"
+
+// quietStandardLog withholds what libraries print through Go's global logger. net/http prints there the bytes a server
+// sends on an idle connection, and those may repeat a credential.
+func quietStandardLog() { log.SetOutput(withheld{}) }
+
+type withheld struct{}
+
+func (withheld) Write(p []byte) (int, error) {
+	caddy.Log().Named("posel").Warn("a library's message was withheld, it may quote a vendor", zap.Int("length", len(p)))
+	return len(p), nil
+}
 
 func (*App) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{ID: "posel", New: func() caddy.Module { return new(App) }}
@@ -115,6 +125,14 @@ func (a *App) Provision(ctx caddy.Context) error {
 		return err
 	}
 	a.Secrets, a.Tokens = state.(*shared).secrets, state.(*shared).tokens
+	stop, _, err := sharedState.LoadOrNew(brakeKey, func() (caddy.Destructor, error) {
+		return &brake{calls: map[*Decision]context.CancelCauseFunc{}}, nil
+	})
+	if err != nil {
+		return err
+	}
+	a.brake = stop.(*brake)
+	quietStandardLog()
 	if a.ManagementRaw != nil {
 		if a.Spec != nil {
 			return errors.New("a managed instance takes no spec in the bootstrap")
@@ -139,6 +157,8 @@ func (a *App) Start() error {
 	if a.management != nil {
 		return a.management.Run(a)
 	}
+	// Without management there is nobody to suspend or to resume.
+	a.SetSuspensions(nil, nil)
 	return nil
 }
 
@@ -151,6 +171,13 @@ func (a *App) Stop() error {
 
 func (a *App) Cleanup() error {
 	a.swap(nil)
+	// Caddy gives the standard logger back when it drops a configuration, after a reload the one still running.
+	quietStandardLog()
+	if a.brake != nil {
+		if _, err := sharedState.Delete(brakeKey); err != nil {
+			return err
+		}
+	}
 	if a.sharedKey != "" {
 		_, err := sharedState.Delete(a.sharedKey)
 		return err
@@ -211,110 +238,6 @@ func (a *App) Active() (int, *Spec) {
 	return a.active.Revision, a.active.Spec
 }
 
-// Suspension stops an upstream, a principal or a grant. It is kept apart from the spec, so no apply can lift it.
-type Suspension struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Target string `json:"target"`
-	// Origin is where the upstream led when it was suspended. The same vendor under a new ID stays suspended.
-	Origin  string     `json:"origin,omitempty"`
-	Reason  string     `json:"reason"`
-	By      string     `json:"by"`
-	At      time.Time  `json:"at"`
-	Expires *time.Time `json:"expires,omitempty"`
-}
-
-func (s *Suspension) covers(d *Decision) bool {
-	if s.Expires != nil && time.Now().After(*s.Expires) {
-		return false
-	}
-	switch s.Kind {
-	case "upstream":
-		return s.Target == d.Upstream || s.Origin != "" && s.Origin == d.origin
-	case "principal":
-		return s.Target == d.Principal
-	case "grant":
-		return s.Target == d.Grant
-	}
-	return true
-}
-
-// SetSuspensions replaces the operators' decisions and cuts the running calls they cover. validUntil bounds how long
-// they may be trusted without news; past it every running call is cut too, since one may have been suspended unseen.
-func (a *App) SetSuspensions(list []Suspension, validUntil *time.Time) {
-	list = slices.Clone(list)
-	a.suspensions.Store(&list)
-	a.validUntil.Store(validUntil)
-	a.cut()
-	a.running.Lock()
-	defer a.running.Unlock()
-	if a.running.stale != nil {
-		a.running.stale.Stop()
-		a.running.stale = nil
-	}
-	if validUntil != nil {
-		a.running.stale = time.AfterFunc(time.Until(*validUntil)+time.Millisecond, a.cut)
-	}
-}
-
-// running are the calls in progress, so that a suspension is a brake and not only a closed gate.
-type running struct {
-	sync.Mutex
-	calls map[*Decision]context.CancelCauseFunc
-	stale *time.Timer
-}
-
-// track registers a call. The caller checks `blocked` after it: a suspension made in between is seen by one or the
-// other.
-func (a *App) track(ctx context.Context, d *Decision) (context.Context, func()) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	a.running.Lock()
-	defer a.running.Unlock()
-	if a.running.calls == nil {
-		a.running.calls = map[*Decision]context.CancelCauseFunc{}
-	}
-	a.running.calls[d] = cancel
-	return ctx, func() {
-		a.running.Lock()
-		delete(a.running.calls, d)
-		a.running.Unlock()
-		cancel(nil)
-	}
-}
-
-func (a *App) cut() {
-	a.running.Lock()
-	defer a.running.Unlock()
-	for d, cancel := range a.running.calls {
-		if f := a.blocked(d); f != nil {
-			cancel(f)
-		}
-	}
-}
-
-// cutReason says why a call's context ended: an operator's stop, or the caller who went away.
-func cutReason(ctx context.Context) string {
-	var f *Failure
-	if errors.As(context.Cause(ctx), &f) {
-		return f.Reason
-	}
-	return "caller-gone"
-}
-
-func (a *App) blocked(d *Decision) *Failure {
-	if until := a.validUntil.Load(); until != nil && time.Now().After(*until) {
-		return RefuseStatus("management-stale", http.StatusServiceUnavailable)
-	}
-	if list := a.suspensions.Load(); list != nil {
-		for i := range *list {
-			if (*list)[i].covers(d) {
-				return Refuse("suspended")
-			}
-		}
-	}
-	return nil
-}
-
 // Explain judges a call without sending it. Without a body it says which grants would need to see one.
 func (a *App) Explain(q *Request, contentType string, body []byte) (Verdict, error) {
 	s, f := a.acquire()
@@ -345,10 +268,18 @@ func (a *App) Explain(q *Request, contentType string, body []byte) (Verdict, err
 			return v, nil
 		}
 	}
-	if f := a.blocked(&Decision{Principal: q.Principal, Upstream: q.Upstream, Grant: v.Grant, origin: u.Origin}); f != nil {
+	if f := a.brake.check(s.decided(q, v.Grant)); f != nil {
 		return Verdict{Grant: v.Grant, Reason: f.Reason}, nil
 	}
 	return v, nil
+}
+
+// withoutValues keeps the cancellation of a context and drops the rest. reverse_proxy leaves a trace in it that would
+// forward the headers of an interim answer to the caller, unmasked.
+func withoutValues(ctx context.Context) (context.Context, func()) {
+	bare, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+	return bare, func() { stop(); cancel() }
 }
 
 // Do sends a request for an auth module, such as a login, under the same rules as any call: fixed HTTPS target,
@@ -357,7 +288,14 @@ func (a *App) Do(ctx context.Context, req *http.Request) (*http.Response, error)
 	if err := a.Network.CheckOrigin("https://" + req.URL.Host); err != nil || req.URL.Scheme != "https" {
 		return nil, errors.New("target not allowed")
 	}
-	return a.exchange.RoundTrip(req.WithContext(ctx))
+	bare, done := withoutValues(ctx)
+	res, err := a.exchange.RoundTrip(req.WithContext(bare))
+	if err != nil {
+		done()
+		return nil, err
+	}
+	res.Body = &closeHook{ReadCloser: res.Body, after: done}
+	return res, nil
 }
 
 // Management gives the management API its other half.

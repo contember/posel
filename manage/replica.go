@@ -120,9 +120,12 @@ func (r *Replica) sync(ctx context.Context) error {
 	r.report.Suspensions = d.SuspensionsRevision
 	for upstream, n := range d.Refreshes {
 		if r.refreshes != nil && r.refreshes[upstream] != n {
-			if _, err := r.app.RefreshUpstream(ctx, upstream); err != nil {
-				r.log.Warn("refresh", zap.Error(err))
-			}
+			// Beside the loop: a slow secret store must not hold up the next suspension.
+			go func() {
+				if _, err := r.app.RefreshUpstream(ctx, upstream); err != nil {
+					r.log.Warn("refresh", zap.Error(err))
+				}
+			}()
 		}
 	}
 	r.refreshes = d.Refreshes

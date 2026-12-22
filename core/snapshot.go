@@ -162,29 +162,40 @@ func loadInline[T any](ctx caddy.Context, namespace string, raw json.RawMessage)
 }
 
 // identify maps the proofs of a request to one principal. Two proofs of different principals are refused.
-func (s *Snapshot) identify(r *http.Request) (string, *Failure) {
+func (s *Snapshot) identify(r *http.Request) (string, []Identity, *Failure) {
 	principal := ""
+	var proven []Identity
 	for _, name := range SortedKeys(s.trusts) {
 		subject, err := s.trusts[name].Identify(r)
 		if err != nil {
-			return "", RefuseStatus("identity-invalid", http.StatusUnauthorized)
+			return "", nil, RefuseStatus("identity-invalid", http.StatusUnauthorized)
 		}
 		if subject == "" {
 			continue
 		}
-		owner, ok := s.owners[Identity{Trust: name, Subject: subject}]
+		who := Identity{Trust: name, Subject: subject}
+		owner, ok := s.owners[who]
 		if !ok {
-			return "", RefuseStatus("identity-unknown", http.StatusUnauthorized)
+			return "", nil, RefuseStatus("identity-unknown", http.StatusUnauthorized)
 		}
 		if principal != "" && principal != owner {
-			return "", RefuseStatus("identity-ambiguous", http.StatusUnauthorized)
+			return "", nil, RefuseStatus("identity-ambiguous", http.StatusUnauthorized)
 		}
-		principal = owner
+		principal, proven = owner, append(proven, who)
 	}
 	if principal == "" {
-		return "", RefuseStatus("identity-missing", http.StatusUnauthorized)
+		return "", nil, RefuseStatus("identity-missing", http.StatusUnauthorized)
 	}
-	return principal, nil
+	return principal, proven, nil
+}
+
+// decided describes a judged request to the brake, for explain.
+func (s *Snapshot) decided(q *Request, grant string) *Decision {
+	g := s.Spec.Grants[grant]
+	return &Decision{
+		Principal: q.Principal, Upstream: q.Upstream, Method: q.Method, Grant: grant,
+		place: s.Spec.Upstreams[q.Upstream].place(), identities: s.Spec.Principals[g.Principal].Identities, pattern: g.Path,
+	}
 }
 
 // Request is what the rules judge.

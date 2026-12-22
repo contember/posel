@@ -169,14 +169,12 @@ func parsePair(values []string) (tls.Certificate, error) {
 	return tls.X509KeyPair([]byte(values[0]), key)
 }
 
-// dropped never leave Posel: a caller's own credentials, headers that make some servers read another method or path
-// than the one judged, and what describes the inside of our network.
-var dropped = map[string]bool{
-	"authorization": true, "cookie": true, "proxy-authorization": true, "proxy-connection": true, "connection": true,
-	"x-http-method": true, "x-http-method-override": true, "x-method-override": true, "x-original-url": true,
-	"x-original-uri": true, "x-rewrite-url": true, "forwarded": true, "via": true, "x-real-ip": true, "early-data": true,
-	"traceparent": true, "tracestate": true, "baggage": true, "expect": true, "accept-encoding": true, "te": true,
-	"trailer": true, "transfer-encoding": true, "upgrade": true, "keep-alive": true, "content-length": true, "host": true,
+// passed are the caller's headers that reach a vendor. Any other one must be named in `passHeaders`: some vendors
+// choose the account, the operation or the method by a header, and no rule would have judged it.
+var passed = map[string]bool{
+	"accept": true, "accept-language": true, "content-type": true, "content-disposition": true, "content-language": true, "content-range": true,
+	"idempotency-key": true, "if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
+	"range": true, "user-agent": true,
 }
 
 // foldHeader joins the spellings that servers behind a CGI-like interface cannot tell apart.
@@ -192,11 +190,10 @@ func (t *Transport) outgoingHeader(in http.Header) http.Header {
 	}
 	out := http.Header{}
 	for name, values := range in {
-		f := foldHeader(name)
-		if dropped[f] || owned[f] || strings.HasPrefix(f, "x-forwarded-") || strings.HasPrefix(f, "x-posel-") {
-			continue
+		named := slices.ContainsFunc(t.PassHeaders, func(p string) bool { return strings.EqualFold(p, name) })
+		if (named || passed[strings.ToLower(name)]) && !owned[foldHeader(name)] {
+			out[name] = slices.Clone(values)
 		}
-		out[name] = slices.Clone(values)
 	}
 	// A compressed answer could carry a credential past the mask.
 	out.Set("Accept-Encoding", "identity")
@@ -215,7 +212,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for _, a := range t.auths {
 		_, query := a.Owns()
 		for _, name := range query {
-			if slices.ContainsFunc(d.Target.Query, func(p Param) bool { return strings.EqualFold(p.Name, name) }) {
+			if slices.ContainsFunc(d.Target.Query, func(p Param) bool { return strings.EqualFold(p.Name, name) }) || d.Document.has(name) {
 				return nil, Refuse("query-refused")
 			}
 		}
@@ -234,7 +231,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	// A token exchange or a slow secret may have taken a while; an operator's stop in the meantime still counts.
-	if f := t.app.blocked(d); f != nil {
+	if f := t.app.brake.check(d); f != nil {
 		return nil, f
 	}
 	res, err := t.send(req, call, conns)
@@ -245,10 +242,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *Transport) send(in *http.Request, call *Call, conns *connections) (*http.Response, error) {
-	// The new context carries cancellation but none of reverse_proxy's values: its trace would forward an interim
-	// answer's headers unmasked.
-	ctx, cancel := context.WithCancel(context.Background())
-	stop := context.AfterFunc(in.Context(), cancel)
+	ctx, done := withoutValues(in.Context())
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 
@@ -264,7 +258,7 @@ func (t *Transport) send(in *http.Request, call *Call, conns *connections) (*htt
 	}
 	out, err := http.NewRequestWithContext(ctx, call.Method, t.origin.String()+call.rawURI(), nil)
 	if err != nil {
-		cancel()
+		done()
 		return nil, FailBeforeSend("internal")
 	}
 	out.Header, out.Body, out.ContentLength, out.GetBody = call.Header, body, length, nil
@@ -279,11 +273,10 @@ func (t *Transport) send(in *http.Request, call *Call, conns *connections) (*htt
 	res, err := transport.RoundTrip(out)
 	call.answerMs = time.Since(call.sentAt).Milliseconds()
 	if err != nil {
-		stop()
-		cancel()
+		done()
 		return nil, classify(in.Context(), err, connected.Load())
 	}
-	res.Body = &closeHook{ReadCloser: res.Body, after: func() { stop(); cancel() }}
+	res.Body = &closeHook{ReadCloser: res.Body, after: done}
 	return res, nil
 }
 
@@ -314,7 +307,7 @@ func classify(ctx context.Context, err error, connected bool) *Failure {
 		// A TLS alert. After a finished handshake it answers the certificate the server asked for later.
 		reason = "certificate"
 	case errors.Is(err, context.Canceled):
-		reason = cutReason(ctx)
+		reason = CutReason(ctx)
 	case errors.As(err, &timeout) && timeout.Timeout():
 		reason = "timeout"
 	}
@@ -341,7 +334,7 @@ func (t *Transport) answer(call *Call, res *http.Response) (*http.Response, erro
 			}
 		}
 	}
-	if e := res.Header.Get("Content-Encoding"); e != "" && !strings.EqualFold(e, "identity") {
+	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
 		return fail("answer-encoded")
 	}
 	for name := range res.Header {
