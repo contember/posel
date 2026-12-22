@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -47,10 +48,17 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 		timeout = time.Duration(*u.AnswerTimeout)
 	}
 	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
+	owners := map[string]bool{}
 	for _, raw := range u.Auth {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
 			return nil, err
+		}
+		for _, name := range auth.Owns() {
+			if owners[foldHeader(name)] {
+				return nil, fmt.Errorf("auth: two modules set the header %s", name)
+			}
+			owners[foldHeader(name)] = true
 		}
 		t.auths = append(t.auths, auth)
 		if reader, ok := auth.(AnswerReader); ok {
