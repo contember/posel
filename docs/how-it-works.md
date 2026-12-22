@@ -154,7 +154,8 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 ## Limits
 
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
-- Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type, or in an encoding such as UTF-16, never passes.
+- Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type never passes.
+- A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body, and binary bodies do not pass at all.
 - Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
 - Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.

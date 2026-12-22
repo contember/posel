@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -89,22 +90,25 @@ func FuzzMask(f *testing.F) {
 	f.Add("a=%73ecret-value%2D1&b=%", 5)
 	f.Add("&#0115;ecret&hyphen;value&#45;&#x31;<", 5)
 	f.Add("secret-value&#451 secret&#45value-1", 5)
+	f.Add("secret-value&#"+strings.Repeat("0", 45)+"45;1", 5)
 	f.Fuzz(func(t *testing.T, text string, size int) {
 		const secret = "secret-value-1"
 		for name, in := range map[string]io.Reader{"whole": strings.NewReader(text), "bytes": iotest.OneByteReader(strings.NewReader(text)), "halves": iotest.HalfReader(strings.NewReader(text))} {
 			r := newMaskReader(io.NopCloser(in), []string{secret}, func() {})
 			var out bytes.Buffer
-			if _, err := io.CopyBuffer(struct{ io.Writer }{&out}, struct{ io.Reader }{r}, make([]byte, 1+uint(size)%64)); err != nil {
+			_, err := io.CopyBuffer(struct{ io.Writer }{&out}, struct{ io.Reader }{r}, make([]byte, 1+uint(size)%64))
+			suspect := errors.Is(err, errSuspect)
+			if err != nil && !suspect {
 				t.Fatal(err)
 			}
 			var inJSON string
 			_ = json.Unmarshal([]byte(`"`+out.String()+`"`), &inJSON)
 			inQuery, _ := url.QueryUnescape(out.String())
 			inHTML := html.UnescapeString(out.String())
-			if out.Len() != len(text) || strings.Contains(out.String()+"\n"+inJSON+"\n"+inQuery+"\n"+inHTML, secret) {
+			if !suspect && out.Len() != len(text) || strings.Contains(out.String()+"\n"+inJSON+"\n"+inQuery+"\n"+inHTML, secret) {
 				t.Fatalf("%s: %q became %q", name, text, out.String())
 			}
-			if !strings.Contains(text, secret[:4]) && !strings.ContainsAny(text, escapeStarts) && out.String() != text {
+			if !strings.Contains(text, secret[:4]) && !strings.ContainsAny(text, escapeStarts) && !suspect && out.String() != text {
 				t.Fatalf("%s: %q became %q", name, text, out.String())
 			}
 		}
@@ -157,6 +161,30 @@ func TestMaskKnowsEscapes(t *testing.T) {
 	buf := make([]byte, 99)
 	if n, err := r.Read(buf); err != nil || string(buf[:n]) != `data: \d+ 100% & more`+"\n\n" {
 		t.Errorf("%q %v", buf[:n], err)
+	}
+}
+
+// An answer is text in UTF-8, however its characters are cut on the way.
+func TestTextReader(t *testing.T) {
+	for in, want := range map[string]string{"": "", "é 😀 \ufffd": "é 😀 \ufffd", "é\x00é": "é", "é\xe9 ": "é", "é\xf0\x9f\x98": "é", "é\xf0\x9f\x98 ": "é", "\xff\xfea\x00": ""} {
+		got, err := io.ReadAll(newMaskReader(&textReader{ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(in)))}, nil, func() {}))
+		if string(got) != want || errors.Is(err, errSuspect) != (in != want) {
+			t.Errorf("%q became %q %v", in, got, err)
+		}
+	}
+	for name, number := range map[string]string{"decimal": "&#" + strings.Repeat("0", 45) + "43;", "hexadecimal": "&#x" + strings.Repeat("0", 45) + "2B;"} {
+		in := "<a" + number + "b>"
+		for _, src := range []io.Reader{strings.NewReader(in), iotest.OneByteReader(strings.NewReader(in))} {
+			got, err := io.ReadAll(newMaskReader(io.NopCloser(src), []string{"a+b"}, func() {}))
+			if !errors.Is(err, errSuspect) || !strings.HasPrefix("<", string(got)) {
+				t.Errorf("%s: %q %v", name, got, err)
+			}
+		}
+	}
+	// Only a number may have any length.
+	name := "/?x=a&" + strings.Repeat("name", 20) + "=1"
+	if got, err := io.ReadAll(newMaskReader(io.NopCloser(strings.NewReader(name)), []string{"a+b"}, func() {})); err != nil || string(got) != name {
+		t.Errorf("%q %v", got, err)
 	}
 }
 

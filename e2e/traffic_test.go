@@ -269,9 +269,11 @@ func TestAnswerTypes(t *testing.T) {
 	spelled := strings.NewReplacer("+", "&plus;", "/", "&#0000000047;", "=", "&equals;").Replace(key)
 	var status int
 	var types []string
-	var body string
+	var body, tag, language string
 	w.vendor(apiHost, func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header()["Content-Type"] = types
+		rw.Header().Set("Etag", tag)
+		rw.Header().Set("Content-Language", language)
 		rw.WriteHeader(status)
 		_, _ = io.WriteString(rw, body)
 	})
@@ -306,6 +308,12 @@ func TestAnswerTypes(t *testing.T) {
 		if c.reason != "" && a.header.Get("Content-Type") != "" {
 			t.Errorf("%s: the type of a body that is not there", name)
 		}
+	}
+	// Neither may a header carry what the mask cannot judge.
+	status, types, body = 200, []string{"application/json"}, "{}"
+	tag, language = longNumber(key), "\xe1"
+	if a := p.get(apiHost, "/v1/1").want(t, 200, "answered", ""); a.body != "{}" || a.header.Get("Etag")+a.header.Get("Content-Language") != "" {
+		t.Errorf("got %s %v", a, a.header)
 	}
 	if !strings.Contains(p.log.String(), `"reason":"answer-withheld"`) {
 		t.Error("the log does not say it")

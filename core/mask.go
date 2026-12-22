@@ -37,8 +37,9 @@ const (
 )
 
 // spelled finds the secret at the start of data, whatever mix of escapes spells it, and says how much of data it takes;
-// 0 when it is not there. More says that it may be there once more of the data has come.
-func spelled(data []byte, secret string) (length int, more bool) {
+// 0 when it is not there. More says that it may be there once more of the data has come, over that a number in HTML is
+// longer than the mask looks, so nobody knows.
+func spelled(data []byte, secret string) (length int, more, over bool) {
 	type place struct{ data, secret int }
 	places := []place{{}}
 	for i := 0; i < len(places); i++ {
@@ -67,8 +68,9 @@ func spelled(data []byte, secret string) (length int, more bool) {
 		text, taken, cut := unescape(rest)
 		more = more || cut
 		if text == "&" {
-			length, cut := anyEntity(rest[taken:])
-			if more = more || cut; length > 0 {
+			length, cut, long := anyEntity(rest[taken:])
+			more, over = more || cut, over || long
+			if length > 0 {
 				_, size := utf8.DecodeRuneInString(want)
 				step(taken+length, size)
 			}
@@ -77,7 +79,7 @@ func spelled(data []byte, secret string) (length int, more bool) {
 			step(taken, len(text))
 		}
 	}
-	return length, more
+	return length, more, over
 }
 
 // unescape reads one character of JSON or a URL, escaped or an `&`, and says what it stands for and how long it is. Cut
@@ -139,11 +141,12 @@ var (
 	entityStart = regexp.MustCompile(`^(#[0-9]*|#[xX][0-9A-Fa-f]*|[0-9A-Za-z]*)$`)
 )
 
-// anyEntity says how long the HTML reference is whose `&` is just before data. What it stands for is not asked: HTML has thousands of
-// names and any number of zeros before a number.
-func anyEntity(data []byte) (taken int, cut bool) {
+// anyEntity says how long the HTML reference is whose `&` is just before data. What it stands for is not asked: HTML has
+// thousands of names and any number of zeros before a number. Over says that a number goes on after the bound.
+func anyEntity(data []byte) (taken int, cut, over bool) {
 	data = data[:min(len(data), longestEntity)]
-	return len(entity.Find(data)), len(data) < longestEntity && entityStart.Match(data)
+	taken = len(entity.Find(data))
+	return taken, len(data) < longestEntity && entityStart.Match(data), taken == longestEntity && data[taken-1] != ';'
 }
 
 func mayStart(c byte, secret string) bool {
@@ -151,16 +154,19 @@ func mayStart(c byte, secret string) bool {
 }
 
 // maskBytes overwrites every secret with asterisks of the same length, so Content-Length stays true.
-func maskBytes(data []byte, secrets []string) (found bool) { return maskFrom(data, len(data), secrets) }
+func maskBytes(data []byte, secrets []string) (found, suspect bool) {
+	return maskFrom(data, len(data), secrets)
+}
 
-// maskFrom overwrites those that start before end.
-func maskFrom(data []byte, end int, secrets []string) (found bool) {
+// maskFrom overwrites those that start before end. What is suspect must not be passed on.
+func maskFrom(data []byte, end int, secrets []string) (found, suspect bool) {
 	for _, s := range secrets {
 		for i := 0; i < end; i++ {
 			if !mayStart(data[i], s) {
 				continue
 			}
-			if n, _ := spelled(data[i:], s); n > 0 {
+			n, _, over := spelled(data[i:], s)
+			if suspect = suspect || over; n > 0 {
 				found = true
 				for j := range n {
 					data[i+j] = '*'
@@ -169,10 +175,43 @@ func maskFrom(data []byte, end int, secrets []string) (found bool) {
 			}
 		}
 	}
-	return found
+	return found, suspect
 }
 
-var errAnswerBroken = errors.New("the vendor's answer broke off")
+var (
+	errAnswerBroken = errors.New("the vendor's answer broke off")
+	// errSuspect is an answer in which the mask could overlook a credential.
+	errSuspect = errors.New("the vendor's answer cannot be checked for credentials")
+)
+
+// textReader passes UTF-8 without a zero byte. In UTF-16 or a national encoding, which an answer may use without saying
+// so, the mask would find nothing. A character that is not whole yet stays back.
+type textReader struct {
+	io.ReadCloser
+	tail []byte
+}
+
+func (t *textReader) Read(p []byte) (int, error) {
+	n := copy(p, t.tail)
+	read, err := t.ReadCloser.Read(p[n:])
+	data := p[:n+read]
+	whole := len(data)
+	for i := len(data) - 1; i >= max(0, len(data)-utf8.UTFMax); i-- {
+		if utf8.RuneStart(data[i]) {
+			if !utf8.FullRune(data[i:]) {
+				whole = i
+			}
+			break
+		}
+	}
+	if !isText(data[:whole]) || whole < len(data) && errors.Is(err, io.EOF) {
+		return 0, errSuspect
+	}
+	t.tail = append(t.tail[:0], data[whole:]...)
+	return whole, err
+}
+
+func isText(b []byte) bool { return utf8.Valid(b) && bytes.IndexByte(b, 0) < 0 }
 
 // maskReader masks a stream. It holds back only bytes that may be the start of a secret, so events of a stream pass
 // at once.
@@ -197,7 +236,7 @@ func (m *maskReader) Read(p []byte) (int, error) {
 		}
 		n, err := m.src.Read(m.buf)
 		m.err = err
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, errSuspect) {
 			// Go's text may quote what the vendor sent.
 			m.err = errAnswerBroken
 		}
@@ -210,8 +249,13 @@ func (m *maskReader) Read(p []byte) (int, error) {
 			// A stream cut inside a credential must not deliver the first part of it.
 			data = data[:len(data)-m.partial(data)]
 		}
-		if maskFrom(data, len(data)-keep, m.secrets) {
+		found, suspect := maskFrom(data, len(data)-keep, m.secrets)
+		if found {
 			m.onFound()
+		}
+		if suspect {
+			m.err, m.held = errSuspect, nil
+			continue
 		}
 		m.ready = data[:len(data)-keep]
 		m.held = bytes.Clone(data[len(data)-keep:])
@@ -229,7 +273,7 @@ func (m *maskReader) partial(data []byte) int {
 			if !mayStart(data[i], s) {
 				continue
 			}
-			if _, more := spelled(data[i:], s); more {
+			if _, more, _ := spelled(data[i:], s); more {
 				longest = len(data) - i
 				break
 			}

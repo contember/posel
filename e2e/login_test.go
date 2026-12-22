@@ -3,6 +3,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -350,6 +351,55 @@ func TestLoginEchoes(t *testing.T) {
 		}
 	}
 }
+
+// The mask reads UTF-8 only. A credential in another encoding must not pass, whatever the answer says about itself.
+func TestLoginEchoesInAnotherEncoding(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	d.password += "á"
+	w.bundle("orders", map[string]string{"password": d.password})
+	p := w.start(options{spec: strings.Replace(w.orderSpec("", ""), "    body: {module: json}\n", "    body: {module: json}\n    answerTypes: [application/xml]\n", 1)})
+	wide := func(s string) string { return strings.Join(strings.Split(s, ""), "\x00") + "\x00" }
+	latin := func(s string) string { return strings.ReplaceAll(s, "á", "\xe1") }
+	const first = `{"note":"příliš","rest":"`
+	for name, c := range map[string]struct {
+		kind    string
+		starts  string
+		encoded func(token, password string) string
+	}{
+		"UTF-16 with a mark":     {"application/xml", "", func(token, _ string) string { return "\xff\xfe" + wide("<e>"+token+"</e>") }},
+		"a declaration in XML":   {"application/xml", "", func(_, p string) string { return latin(`<?xml version="1.0" encoding="ISO-8859-1"?><e>` + p + `</e>`) }},
+		"UTF-16 without a word":  {"application/json", "", func(token, _ string) string { return wide(`{"e":"` + token + `"}`) }},
+		"a charset of one byte":  {"application/json; charset=iso-8859-1", "", func(_, p string) string { return `{"e":"` + p + `"}` }},
+		"a charset with a star":  {"application/json; charset*=us-ascii''utf-16", "", func(_, p string) string { return `{"e":"` + p + `"}` }},
+		"UTF-16 after the start": {"application/json", first, func(token, _ string) string { return wide(token) + `"}` }},
+		"one byte after it":      {"application/json", first, func(_, p string) string { return latin(p) + `"}` }},
+		"a long number after it": {"application/json", first, func(token, _ string) string { return longNumber(token) + `"}` }},
+	} {
+		d.change(func() {
+			d.operation = func(rw http.ResponseWriter, r *http.Request) {
+				rw.Header().Set("Content-Type", c.kind)
+				_, _ = io.WriteString(rw, c.starts)
+				if c.starts != "" {
+					_ = http.NewResponseController(rw).Flush()
+					time.Sleep(50 * time.Millisecond)
+				}
+				_, _ = io.WriteString(rw, c.encoded(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), d.password))
+			}
+		})
+		a := p.get(orderHost, "/orders/1")
+		if c.starts == "" {
+			a.want(t, 200, "answered", "answer-withheld")
+		}
+		if a.status != 200 || a.result != "answered" || (a.err != nil) != (c.starts != "") || a.body != c.starts {
+			t.Errorf("%s: got %s", name, a)
+		}
+	}
+	eventually(t, "the log tells of every broken answer", func() bool { return strings.Count(p.log.String(), `"reason":"answer-broken"`) == 3 })
+}
+
+// longNumber writes the first character as a number that HTML understands and the mask does not read to its end.
+func longNumber(s string) string { return fmt.Sprintf("&#%050d;", s[0]) + s[1:] }
 
 // A stop is confirmed only when no password is on its way either.
 func TestStopEndsTheLogin(t *testing.T) {
