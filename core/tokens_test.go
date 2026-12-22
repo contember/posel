@@ -78,6 +78,45 @@ func TestExchangeEndsWithTheLastWaiter(t *testing.T) {
 	}
 }
 
+// The answer to a login that nobody waits for any more comes after the next login has its own. The newer one stays.
+func TestLateAnswerOfACancelledExchange(t *testing.T) {
+	for name, late := range map[string]error{"a token": nil, "a refusal": &CredentialRefused{FailBeforeSend("login-refused")}} {
+		tokens := NewTokens()
+		began, answer := make(chan struct{}), make(chan struct{})
+		ctx, leave := context.WithCancel(t.Context())
+		left := make(chan struct{})
+		go func() {
+			defer close(left)
+			_, _ = tokens.Get(ctx, "a", func(context.Context) (Token, error) {
+				close(began)
+				<-answer
+				return fresh("old"), late
+			})
+		}()
+		<-began
+		leave()
+		for gone := false; !gone; time.Sleep(time.Millisecond) {
+			tokens.mu.Lock()
+			gone = tokens.flights["a"] == nil
+			tokens.mu.Unlock()
+		}
+		get := func(value string) (string, error) {
+			return tokens.Get(t.Context(), "a", func(context.Context) (Token, error) { return fresh(value), nil })
+		}
+		if got, err := get("new"); got != "new" {
+			t.Fatalf("%s: %q %v", name, got, err)
+		}
+		close(answer)
+		<-left
+		if got, err := get("third"); got != "new" {
+			t.Errorf("%s: after the late answer the next call got %q %v", name, got, err)
+		}
+		if len(tokens.refused) != 0 {
+			t.Errorf("%s: the late refusal is remembered", name)
+		}
+	}
+}
+
 // However close two calls come, one key has one exchange.
 func TestOneExchangeAtATime(t *testing.T) {
 	tokens := NewTokens()

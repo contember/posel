@@ -112,9 +112,12 @@ func (t *Tokens) run(ctx context.Context, key string, f *flight, exchange func(c
 	token, err := exchange(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.flights[key] == f {
-		delete(t.flights, key)
+	if t.flights[key] != f {
+		// Nobody waits any more. The next exchange may have its token already, and this one could be older.
+		f.err = FailBeforeSend("cancelled")
+		return
 	}
+	delete(t.flights, key)
 	now := time.Now()
 	maps.DeleteFunc(t.cached, func(_ string, old Token) bool { return now.After(old.Expires) })
 	maps.DeleteFunc(t.refused, func(_ string, old refusal) bool { return now.After(old.until) })
