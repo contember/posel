@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"encoding/base64"
 	"net/http"
 	"strings"
 	"testing"
@@ -35,12 +36,13 @@ func TestKeyBesideBasic(t *testing.T) {
 			respond(rw, 401, `{}`)
 			return
 		}
-		respond(rw, 200, `{"key":"`+key+`","basic":"`+r.Header.Get("Authorization")+`","password":"`+password+`"}`)
+		respond(rw, 200, `{"key":"`+key+`","basic":"`+strings.TrimPrefix(r.Header.Get("Authorization"), "Basic ")+`","password":"`+password+`"}`)
 	})
 	p := w.controller(options{})
 	p.apply(w.stockSpec(), 0)
 	a := p.call(ask{method: "GET", host: stockHost, uri: "/items/1", header: map[string]string{"X-Api-Key": "of the caller", "X_api_key": "too"}}).want(t, 200, "answered", "")
-	if strings.Count(a.body, "***") < 3 {
+	stars := func(s string) string { return strings.Repeat("*", len(s)) }
+	if want := `{"key":"` + stars(key) + `","basic":"` + stars(base64.StdEncoding.EncodeToString([]byte("shop-user:"+password))) + `","password":"` + stars(password) + `"}`; a.body != want {
 		t.Errorf("got %s", a.body)
 	}
 
@@ -60,7 +62,7 @@ func TestKeyBesideBasic(t *testing.T) {
 
 	good := w.stockSpec()
 	for want, change := range map[string][2]string{
-		"two modules set the header": {"name: X-Api-Key", "name: authorization"},
+		"two modules set the header": {"name: X-Api-Key", "name: AUTHORIZATION"},
 		"name must be":               {"name: X-Api-Key", "name: Content-Length"},
 		"such as X-Api-Key":          {"name: X-Api-Key", "name: X-Posel-Call"},
 		"reference":                  {`password: "file://stock#password"`, "password: abc"},
