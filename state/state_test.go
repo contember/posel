@@ -132,7 +132,10 @@ func TestDynamo(t *testing.T) {
 // silent makes the instance one that has not written for long.
 func silent(t *testing.T, s *Dynamo) {
 	t.Helper()
-	i := key(pkInstance, s.instance)
+	i, err := s.get(t.Context(), pkInstance, s.instance)
+	if err != nil {
+		t.Fatal(err)
+	}
 	i["seen"] = whole(time.Now().Add(-silence).Unix())
 	if _, err := s.client.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: s.table, Item: i}); err != nil {
 		t.Fatal(err)
@@ -740,5 +743,44 @@ func TestUnknownStopsAreAnError(t *testing.T) {
 		if _, _, err := s.Suspensions(t.Context()); err == nil || !strings.Contains(err.Error(), "suspension") {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// Each instance tells the others about itself. One that is silent, or has nothing to tell yet, is not among them.
+func TestReports(t *testing.T) {
+	a := testTable(t)
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *a.table, Region: "eu-central-1", Endpoint: os.Getenv("POSEL_TEST_DYNAMODB")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	others := func(s *Dynamo) []Report {
+		t.Helper()
+		list, err := s.Others(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	if list := others(a); len(list) != 0 {
+		t.Errorf("before the first report: %+v", list)
+	}
+	at := time.Now().UTC()
+	b.Share(func() Report {
+		return Report{Binary: "x", Revision: 7, Seen: at, Since: at, Calls: map[string]core.Traffic{"https://shop.example.com": {Answered: 3, LastAnswered: &at}}}
+	})
+	if err := b.live(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	list := others(a)
+	if len(list) != 1 || list[0].Revision != 7 || list[0].Calls["https://shop.example.com"].Answered != 3 || !list[0].Seen.Equal(at) {
+		t.Errorf("%+v", list)
+	}
+	if list := others(b); len(list) != 0 {
+		t.Errorf("it is not another one to itself: %+v", list)
+	}
+	silent(t, b)
+	if list := others(a); len(list) != 0 {
+		t.Errorf("after the silence: %+v", list)
 	}
 }

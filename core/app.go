@@ -43,6 +43,7 @@ type App struct {
 	pace     *pace
 	ledger   Ledger
 	settler  *settler
+	tally    *tally
 
 	mu     sync.RWMutex
 	active *Snapshot
@@ -56,7 +57,7 @@ const (
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, Tokens: NewTokens(), brake: newBrake(), pace: newPace(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
+	a := &App{log: logger, Network: config.Network, Tokens: NewTokens(), brake: newBrake(), pace: newPace(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger), tally: newTally(time.Now())}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}
@@ -186,10 +187,35 @@ func (a *App) Explain(q *Request, contentType string, body []byte) (Verdict, err
 			return v, nil
 		}
 	}
-	if f := a.brake.check(s.decided(q, v.Grant)); f != nil {
+	if f := a.brake.check(s.Spec.decision(v.Grant)); f != nil {
 		return Verdict{Grant: v.Grant, Reason: f.Reason}, nil
 	}
 	return v, nil
+}
+
+// Credentials says of each upstream in the running spec, which it returns too, whether its secrets are there: `ok`, `stale` when the last value
+// still holds and cannot be read again, or `missing`, which stops the calls.
+func (a *App) Credentials(ctx context.Context) (revision int, spec *Spec, byUpstream map[string]string) {
+	s, f := a.acquire()
+	if f != nil {
+		return 0, nil, nil
+	}
+	// The snapshot keeps the secrets in use until the end.
+	defer s.inUse.Done()
+	out := map[string]string{}
+	for name, u := range s.upstreams {
+		out[name] = "ok"
+		for _, h := range u.secrets {
+			if _, _, err := h.Get(ctx); err != nil {
+				out[name] = "missing"
+				break
+			}
+			if h.stale() {
+				out[name] = "stale"
+			}
+		}
+	}
+	return s.Revision, s.Spec, out
 }
 
 // Do sends a module's own request, such as one for an issuer's keys, under the same rules as any call: fixed HTTPS

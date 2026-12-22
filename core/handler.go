@@ -214,12 +214,15 @@ func (r *recorder) WriteHeader(status int) {
 
 func (r *recorder) extend() { _ = r.connection.SetWriteDeadline(time.Now().Add(r.patience)) }
 
-// logCall writes one line per call. It names our own IDs only: no path, query, header or body.
+// logCall counts the call and writes one line about it. It names our own IDs only: no path, query, header or body.
 func (a *App) logCall(d *Decision, rec *recorder, f *Failure, took time.Duration, cut bool) {
 	result, reason := Answered, d.broken
 	if f != nil {
 		result, reason = f.Result, f.Reason
+	} else if cut && reason == "" {
+		result, reason = MaybeSent, "internal"
 	}
+	a.tally.count(d.origin, result, reason, rec.status, d.CallID, time.Now())
 	fields := []any{
 		slog.String("call", d.CallID), slog.Int("revision", d.Revision), slog.String("principal", d.Principal),
 		slog.String("upstream", d.Upstream), slog.String("grant", d.Grant), slog.String("result", string(result)),

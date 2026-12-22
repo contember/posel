@@ -18,6 +18,11 @@ const people = "spiffe://example.org/people/"
 
 // controller starts a managed instance; the state survives a restart with the same name.
 func (w *world) controller(o options) *posel {
+	w.managed(&o)
+	return w.start(o)
+}
+
+func (w *world) managed(o *options) {
 	o.name = cmp.Or(o.name, "posel")
 	if o.manage == "" {
 		o.manage = freeAddress()
@@ -29,7 +34,7 @@ func (w *world) controller(o options) *posel {
 	if o.spec != "" {
 		managed, o.spec = "spec: "+w.file(o.name+".managed.yaml", o.spec)+"\n", ""
 	}
-	o.management = fmt.Sprintf(`listen: %s
+	o.management = o.more + fmt.Sprintf(`listen: %s
 tls: {certificate: 'file://posel#certificate', key: 'file://posel#key', clientCa: 'file://admins'}
 state: %s
 %sroles:
@@ -38,7 +43,6 @@ state: %s
   %sdeployer: [viewer, deployer]
   %sauditor: [auditor]
 `, o.manage, o.state, managed, people, people, people, people)
-	return w.start(o)
 }
 
 func port(address string) string { return address[strings.LastIndex(address, ":")+1:] }

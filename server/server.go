@@ -54,15 +54,33 @@ func openState(ctx context.Context, s State) (state.Store, error) {
 	return state.OpenFile(s.File)
 }
 
+// newController needs no store for a check, which only builds it.
+func newController(app *core.App, store state.Store, m *Management, log *slog.Logger) (*manage.Controller, error) {
+	c, err := manage.NewController(app, store, m.Roles, log)
+	if err == nil && m.Identity != nil {
+		var source core.IdentitySource
+		if source, err = app.Identity(m.Identity); err == nil {
+			err = c.Admit(source, m.Callers)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("management: %w", err)
+	}
+	return c, nil
+}
+
 // Check says whether an instance would start with these settings. It reads no secret and opens no port.
 func Check(b *Bootstrap, logs io.Writer) error {
-	app, _, err := newApp(b, nil, logs)
+	app, logger, err := newApp(b, nil, logs)
 	if err != nil {
 		return err
 	}
 	defer app.Close()
 	refs := []string{b.TLS.Certificate, b.TLS.Key}
 	if m := b.Management; m != nil {
+		if _, err := newController(app, nil, m, logger); err != nil {
+			return err
+		}
 		refs = append(refs, m.TLS.Certificate, m.TLS.Key, m.TLS.ClientCA)
 	}
 	for _, ref := range refs {
@@ -106,9 +124,9 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 	failed := make(chan error, 3)
 	var management *listener
 	if m := b.Management; m != nil {
-		controller, err := manage.NewController(app, store, m.Roles, logger)
+		controller, err := newController(app, store, m, logger)
 		if err != nil {
-			return fmt.Errorf("management: %w", err)
+			return err
 		}
 		// Before any port is open, so no call can slip past a stored suspension.
 		if err := controller.Restore(ctx); err != nil {
@@ -133,7 +151,7 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 			}()
 			defer func() { stop(); <-followed }()
 		}
-		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger, b.CallerTimeout)
+		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, &clients{m.TLS.ClientCA, m.Identity == nil}, controller.Handler(), logger, b.CallerTimeout)
 		if err != nil {
 			return fmt.Errorf("management: %w", err)
 		}
@@ -152,7 +170,7 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 		}
 		app.Publish(next, 0)
 	}
-	proxy, err := listen(ctx, app, b.Listen, b.TLS, "", app, logger, b.CallerTimeout)
+	proxy, err := listen(ctx, app, b.Listen, b.TLS, nil, app, logger, b.CallerTimeout)
 	if err != nil {
 		return err
 	}
@@ -202,8 +220,8 @@ type listener struct {
 }
 
 // listen opens a port once its certificate is there: an instance that cannot serve must not look started.
-func listen(ctx context.Context, app *core.App, address string, pair KeyPair, clientCA string, handler http.Handler, log *slog.Logger, callerTimeout core.Duration) (*listener, error) {
-	material, err := newCertificate(app.Secrets, pair, clientCA, log)
+func listen(ctx context.Context, app *core.App, address string, pair KeyPair, who *clients, handler http.Handler, log *slog.Logger, callerTimeout core.Duration) (*listener, error) {
+	material, err := newCertificate(app.Secrets, pair, who, log)
 	if err != nil {
 		return nil, fmt.Errorf("tls: %w", err)
 	}

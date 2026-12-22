@@ -62,7 +62,7 @@ The server's own certificate comes from the same stores, and each new connection
 
 ## Management
 
-Management has its own port and lets in only client certificates of its CA. The certificate is checked again for every request, as no connection is kept. The bootstrap gives roles to the URI in the certificate: `viewer`, `operator` (suspensions, refresh), `deployer` (specs) and `auditor`.
+Management has its own port and lets in client certificates of its CA, and applications by a token, [below](#the-state-of-all-integrations). The certificate is checked again for every request, as no connection is kept. The bootstrap gives roles to the URI in the certificate: `viewer`, `operator` (suspensions, refresh), `deployer` (specs) and `auditor`.
 
 Revisions, suspensions, the audit and the totals of daily limits are in one place, the `state`. It is a file for one instance, or a DynamoDB table for several.
 
@@ -75,6 +75,52 @@ Revisions, suspensions, the audit and the totals of daily limits are in one plac
 - A suspension also cuts running calls. One the vendor may already have ends as `maybe-sent`; an answer that has begun is broken off. It is confirmed when none of those calls can still begin at a vendor, or after 2 seconds. A vendor that answers before it has taken the whole request may get a little more of that one.
 - `refresh` fails when any of the secrets could not be read. The last value stays in use.
 - `audit` and `revisions` list the newest first, 100 at a time; `--before` continues.
+
+## The state of all integrations
+
+`GET /v1/integrations` of the management API, or `posel integrations`, says about each upstream of the running spec what a page for operators needs:
+
+```json
+{
+  "asOf": "2026-03-01T10:00:00Z", "revision": 7,
+  "instances": [{"binary": "3f2a…", "revision": 7, "seen": "2026-03-01T09:59:58Z"}],
+  "integrations": [{
+    "upstream": "shop", "origin": "https://shop.example.com",
+    "state": "partly-suspended",
+    "suspensions": [{"id": "k3v…", "kind": "grant", "target": "refund", "reason": "incident", "by": "spiffe://example.org/people/alice", "at": "2026-03-01T09:40:00Z", "expires": null}],
+    "credentials": "ok", "credentialExpires": null,
+    "calls": {
+      "since": "2026-03-01T09:05:00Z", "answered": 120, "vendorErrors": 3, "refused": 1, "notSent": 0, "maybeSent": 1,
+      "lastAnswered": "2026-03-01T09:59:51Z",
+      "lastFailure": {"at": "2026-03-01T09:41:12Z", "result": "refused", "reason": "suspended", "call": "8a1c…"}
+    },
+    "grants": [{
+      "name": "refund", "principal": "web", "method": "POST", "path": "/orders/{id}/refunds", "suspended": true,
+      "daily": {"day": "2026-03-01", "max": 5000000, "totals": [{"by": {"merchantNumber": "7"}, "taken": 125000}], "unknown": 1}
+    }]
+  }]
+}
+```
+
+- `state` is `suspended` when no grant lets a call through, `partly-suspended` when only some do, otherwise `open`. A suspended principal counts at every upstream it has a grant for. `suspensions` lists each stop that has a part in it.
+- `credentials` is `ok`, `stale` when the last value still holds and cannot be read again, or `missing`: then no call is sent. It is what the asked instance has. `credentialExpires` is always null so far.
+- `calls` covers about the last hour, from `since`. The counts are of the instances that live now: a restart starts them anew, and with `state` in a file there is one. `vendorErrors` are those of the answered that came with the status 400 or higher; a lookup that finds nothing is there too. `lastAnswered` and `lastFailure` may be older than the hour, up to the last restart. `call` finds the failure in the log. A call for an unknown host belongs to no upstream and is only in the log.
+- `daily` is null for a grant without a limit. `totals` has one line for each `by` that took something on that day. Grants with the same limit for several callers show the same total. `unknown` counts the calls that somebody must look up at the vendor.
+- `instances` are those that have written within the last 30 seconds, the asked one first.
+
+An application can show this to its own users. It signs in with the token of its platform, as it does for calls:
+
+```yaml
+management:
+  identity: {module: token, issuer: https://issuer.example.com, audience: posel-manage, keys: https://issuer.example.com/jwks.json}
+  callers: {"arn:aws:iam::123456789012:role/app-web": [viewer]}
+```
+
+- Give it an `audience` of its own. With the one for calls, a token on its way to a vendor would open this port too.
+- An application can only be a `viewer`. The API records who made a change, and a token names a program and not a person.
+- A viewer reads the spec, the suspensions and the values that `by` and `once` keep as well. Everything that runs under the role can ask for the token, so give the role to nothing that must not read them.
+- With `identity` set, a connection without a certificate gets as far as the check of its token. Without it the TLS handshake refuses it.
+- Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look.
 
 ## Several instances
 

@@ -18,17 +18,27 @@ import (
 type certificate struct {
 	pair []*core.Secret
 	// ca is nil on the listener for applications.
-	ca  *core.Secret
-	log *slog.Logger
+	ca *core.Secret
+	// certified: a client without a certificate is not let in.
+	certified bool
+	log       *slog.Logger
 
 	mu     sync.Mutex
 	tried  []string // the last material seen, good or bad
 	config *tls.Config
 }
 
+// clients says who may open a connection.
+type clients struct {
+	// ca refers to the CA of their certificates.
+	ca string
+	// certified: one without a certificate is not let in.
+	certified bool
+}
+
 const materialTimeout = 10 * time.Second
 
-func newCertificate(secrets *core.Secrets, pair KeyPair, clientCA string, log *slog.Logger) (*certificate, error) {
+func newCertificate(secrets *core.Secrets, pair KeyPair, who *clients, log *slog.Logger) (*certificate, error) {
 	c := &certificate{log: log}
 	for _, ref := range []string{pair.Certificate, pair.Key} {
 		s, err := secrets.Open(ref)
@@ -38,9 +48,10 @@ func newCertificate(secrets *core.Secrets, pair KeyPair, clientCA string, log *s
 		}
 		c.pair = append(c.pair, s)
 	}
-	if clientCA != "" {
+	if who != nil {
 		var err error
-		if c.ca, err = secrets.Open(clientCA); err != nil {
+		c.certified = who.certified
+		if c.ca, err = secrets.Open(who.ca); err != nil {
 			c.close()
 			return nil, err
 		}
@@ -103,6 +114,9 @@ func (c *certificate) handshake(hello *tls.ClientHelloInfo) (*tls.Config, error)
 	}
 	config = config.Clone()
 	config.ClientAuth, config.ClientCAs = tls.RequireAndVerifyClientCert, x509.NewCertPool()
+	if !c.certified {
+		config.ClientAuth = tls.VerifyClientCertIfGiven
+	}
 	if !config.ClientCAs.AppendCertsFromPEM([]byte(pem)) {
 		return nil, errors.New("no client CA")
 	}

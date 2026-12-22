@@ -52,6 +52,11 @@ type Management struct {
 	Spec string `json:"spec,omitempty"`
 	// Roles maps the URI SAN of a client certificate to what its holder may do.
 	Roles map[string][]string `json:"roles"`
+	// Identity lets applications in by a token, such as {module: token, …}. Its audience must not be that of the calls:
+	// otherwise whoever may call a vendor holds a proof for this port too.
+	Identity json.RawMessage `json:"identity,omitempty"`
+	// Callers maps a token's subject to its roles. An application can only be a viewer.
+	Callers map[string][]string `json:"callers,omitempty"`
 }
 
 // State says where revisions, suspensions, the audit and the day's totals are.
@@ -111,6 +116,9 @@ func (b *Bootstrap) check() error {
 	}
 	if m != nil && (m.Listen == "" || m.TLS.Certificate == "" || m.TLS.Key == "" || m.TLS.ClientCA == "") {
 		return errors.New("management: listen, tls.certificate, tls.key and tls.clientCa are required")
+	}
+	if m != nil && (m.Identity == nil) != (len(m.Callers) == 0) {
+		return errors.New("management: identity and callers belong together")
 	}
 	if m != nil {
 		if err := m.State.check(); err != nil {

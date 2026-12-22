@@ -62,6 +62,19 @@ func TestReservation(t *testing.T) {
 	if next := take(decision("A", "2", "5"), now); next.ID == first.ID || next.Counter != first.Counter {
 		t.Error("another operation must have its own reservation in the same total")
 	}
+	// The page finds the total of a grant by the same rule.
+	spec := &Spec{Upstreams: map[string]*Upstream{"cards": {Origin: "https://cards.example.com"}, "other": {Origin: "https://other.example.com"}}, Grants: map[string]*Grant{}}
+	for name, upstream := range map[string]string{"refund": "cards", "elsewhere": "other"} {
+		g := *grant
+		g.Upstream = upstream
+		spec.Grants[name] = &g
+	}
+	if by, ok := spec.TakesFrom(&first, "refund"); !ok || len(by) != 1 || by["merchant"] != "A" {
+		t.Errorf("the grant does not know its own total: %v %v", by, ok)
+	}
+	if _, ok := spec.TakesFrom(&first, "elsewhere"); ok {
+		t.Error("the grant of another vendor claims the total")
+	}
 	if other := take(decision("B", "1", "5"), now); other.ID == first.ID || other.Counter == first.Counter {
 		t.Error("another merchant must have its own total")
 	}

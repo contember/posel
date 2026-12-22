@@ -66,6 +66,15 @@ func (d *Decision) form(kind string) Form {
 	return Form{d.Grant, d.origin, d.identities, d.Method, d.pattern, d.operation}
 }
 
+// decision describes a call by the grant as the brake sees it.
+func (s *Spec) decision(grant string) *Decision {
+	g := s.Grants[grant]
+	return &Decision{
+		Principal: g.Principal, Upstream: g.Upstream, Method: g.Method, Grant: grant,
+		origin: s.Upstreams[g.Upstream].Origin, identities: s.Principals[g.Principal].Identities, pattern: g.Path, operation: g.Operation,
+	}
+}
+
 // Follow adds what the target is called and what it is in this spec. Without that, one edit could change the name and
 // a later one the rest, and the stop would lose its target. It says whether the spec knows the target.
 func (s *Suspension) Follow(spec *Spec) (known bool) {
@@ -107,6 +116,16 @@ func (s *Suspension) matches(f Form) bool {
 		return place && caller && have.Method == f.Method && have.Operation == f.Operation && samePattern(have.Path, f.Path)
 	})
 }
+
+// Stops says whether a call by this grant would be stopped.
+func (s *Suspension) Stops(spec *Spec, grant string) bool { return s.covers(spec.decision(grant)) }
+
+// StopsUpstream says whether the stop is one of the whole upstream.
+func (s *Suspension) StopsUpstream(spec *Spec, name string) bool {
+	return s.Kind == "upstream" && s.covers(&Decision{Upstream: name, origin: spec.Upstreams[name].Origin})
+}
+
+func (s *Suspension) covers(d *Decision) bool { return !s.Expired() && s.matches(d.form(s.Kind)) }
 
 // Expired says whether the stop has lifted itself.
 func (s *Suspension) Expired() bool { return s.Expires != nil && time.Now().After(*s.Expires) }
@@ -184,7 +203,7 @@ func (b *brake) covering(d *Decision) *Failure {
 	if b.stopped {
 		return &Failure{Result: NotSent, Reason: "stopping", Status: http.StatusServiceUnavailable}
 	}
-	if d != nil && slices.ContainsFunc(b.list, func(s Suspension) bool { return !s.Expired() && s.matches(d.form(s.Kind)) }) {
+	if d != nil && slices.ContainsFunc(b.list, func(s Suspension) bool { return s.covers(d) }) {
 		return Refuse("suspended")
 	}
 	return nil

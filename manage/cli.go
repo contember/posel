@@ -170,6 +170,7 @@ func AddCommands(root *cobra.Command) {
 
 	add("spec", "Prints the stored spec and whether it runs", show("/v1/spec"), nil, cobra.NoArgs)
 	add("status", "Prints revisions, modules, and secrets' freshness", show("/v1/status"), nil, cobra.NoArgs)
+	add("integrations", "Prints what each vendor's calls, stops, secrets and daily totals are like now", show("/v1/integrations"), nil, cobra.NoArgs)
 	add("suspensions", "Lists the suspensions", show("/v1/suspensions"), nil, cobra.NoArgs)
 	var before uint64
 	var limit int

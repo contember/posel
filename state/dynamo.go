@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -36,6 +37,7 @@ type Dynamo struct {
 	table  *string
 	// instance names this opening. Its record says when it last wrote.
 	instance string
+	report   atomic.Pointer[func() Report]
 	stop     context.CancelFunc
 	stopped  chan struct{}
 }
@@ -44,6 +46,8 @@ type Dynamo struct {
 const (
 	beat    = 5 * time.Second
 	silence = 30 * time.Second
+	// forgotten is when the table may delete the record, by its attribute `expires`.
+	forgotten = 24 * time.Hour
 )
 
 // OpenDynamo reads and writes once, so a missing table or a missing right shows at the start.
@@ -84,7 +88,13 @@ func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
 
 func (s *Dynamo) live(ctx context.Context) error {
 	i := key(pkInstance, s.instance)
-	i["seen"] = whole(time.Now().Unix())
+	if report := s.report.Load(); report != nil {
+		var err error
+		if i, err = record(pkInstance, s.instance, (*report)()); err != nil {
+			return err
+		}
+	}
+	i["seen"], i["expires"] = whole(time.Now().Unix()), whole(time.Now().Add(forgotten).Unix())
 	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
 	return err
 }
@@ -104,7 +114,30 @@ func (s *Dynamo) lives(ctx context.Context, instance string) (lives bool, silent
 	if i != nil {
 		condition, values = "seen = :seen", item{":seen": whole(seen)}
 	}
-	return time.Since(time.Unix(seen, 0)) < silence, s.check(key(pkInstance, instance), condition, values, errAgain), nil
+	return recent(seen), s.check(key(pkInstance, instance), condition, values, errAgain), nil
+}
+
+func recent(seen int64) bool { return time.Since(time.Unix(seen, 0)) < silence }
+
+// Share takes effect with the next beat.
+func (s *Dynamo) Share(report func() Report) { s.report.Store(&report) }
+
+func (s *Dynamo) Others(ctx context.Context) ([]Report, error) {
+	var out []Report
+	in := &dynamodb.QueryInput{KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pkInstance)}}
+	err := s.query(ctx, in, 0, func(i item) error {
+		seen, err := wholeOf(i, "seen")
+		// One that has just started has nothing to tell yet.
+		if err != nil || !recent(seen) || textOf(i, "sk") == s.instance || textOf(i, "record") == "" {
+			return err
+		}
+		r, err := read[Report](i)
+		if err == nil {
+			out = append(out, *r)
+		}
+		return err
+	})
+	return out, err
 }
 
 type item = map[string]types.AttributeValue

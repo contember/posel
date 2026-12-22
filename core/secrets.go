@@ -264,6 +264,13 @@ func (h *Secret) reload(ctx context.Context) error {
 	}
 }
 
+// stale says that the last read failed, so the value is an older one.
+func (h *Secret) stale() bool {
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	return h.entry.failure != ""
+}
+
 // SecretStatus says how fresh a secret is, never what it is.
 type SecretStatus struct {
 	Secret   string    `json:"secret"`

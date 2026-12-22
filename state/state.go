@@ -51,7 +51,22 @@ type Store interface {
 	Audit(ctx context.Context, r AuditRecord) error
 	AuditLog(ctx context.Context, p Page) ([]AuditRecord, error)
 
+	// Share sets what this instance tells the others about itself from now on.
+	Share(report func() Report)
+	// Others are the last reports of the other instances that live. A store of a single instance has none.
+	Others(ctx context.Context) ([]Report, error)
+
 	Close() error
+}
+
+// Report is what one instance knows about its own work.
+type Report struct {
+	Binary   string    `json:"binary"`
+	Revision int       `json:"revision"`
+	Seen     time.Time `json:"seen"`
+	// Calls are by the origin of the vendor and count from Since.
+	Since time.Time               `json:"since"`
+	Calls map[string]core.Traffic `json:"calls"`
 }
 
 // Change is a new revision. With it go the suspensions that follow the new spec: neither a crash nor another instance

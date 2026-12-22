@@ -91,8 +91,9 @@ var routes = map[string]route{
 		running, _ := c.app.Active()
 		return stored{desired, running == desired.ID}, nil
 	}},
-	"GET /v1/status":    {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return c.status(r.Context()) }},
-	"GET /v1/revisions": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return list(r, c.store.Revisions) }},
+	"GET /v1/integrations": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return c.integrations(r.Context()) }},
+	"GET /v1/status":       {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return c.status(r.Context()) }},
+	"GET /v1/revisions":    {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return list(r, c.store.Revisions) }},
 	"GET /v1/suspensions": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) {
 		list, _, err := c.store.Suspensions(r.Context())
 		return list, err
@@ -283,21 +284,16 @@ func readJSON(r *http.Request, v any) error {
 	return nil
 }
 
-// Handler serves the management API. Its listener must have verified the client's certificate.
+// Handler serves the management API. Its listener must have verified the client's certificate, if there is one.
 func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for pattern, rt := range routes {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			by := subject(r)
-			if by == "" {
-				reply(w, http.StatusUnauthorized, map[string]string{"error": "a client certificate with one URI SAN is required"})
-				return
-			}
 			var out any
-			var err error
-			if slices.Contains(c.roles[by], rt.role) {
+			by, roles, err := c.caller(r)
+			if err == nil && slices.Contains(roles, rt.role) {
 				out, err = rt.run(c, r, by)
-			} else {
+			} else if err == nil {
 				err = c.reject(r.Context(), state.AuditRecord{Actor: by, Action: pattern, Result: "forbidden"}, http.StatusForbidden, "the role "+rt.role+" is required")
 			}
 			// The server's limit counts from the request. A change that took longer is made, and its author must learn that.
@@ -318,6 +314,24 @@ func (c *Controller) Handler() http.Handler {
 		})
 	}
 	return mux
+}
+
+// caller proves who asks and says what they may do.
+func (c *Controller) caller(r *http.Request) (by string, roles []string, err error) {
+	if by = subject(r); by != "" && r.Header.Get("Authorization") == "" {
+		return by, c.roles[by], nil
+	}
+	if by == "" && c.identity != nil {
+		by, err = c.identity.Identify(r)
+		if errors.Is(err, core.ErrIdentityUnavailable) {
+			return "", nil, &problem{http.StatusServiceUnavailable, err.Error()}
+		}
+		// Not in the audit: a program with a wrong setting would fill it.
+		if roles = c.callers[by]; err == nil && len(roles) > 0 {
+			return by, roles, nil
+		}
+	}
+	return "", nil, &problem{http.StatusUnauthorized, "one proof is required: a client certificate with one URI SAN or the token of a known caller"}
 }
 
 // subject is the one URI SAN of a verified client certificate.
