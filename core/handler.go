@@ -98,6 +98,11 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	if f := a.brake.decide(call, d); f != nil {
 		return f
 	}
+	leave, f := a.pace.enter(u.Origin, u.Calls, time.Now())
+	if f != nil {
+		return f
+	}
+	defer leave()
 	res, err := u.transport.send(ctx, call.cancel, d, r.Header)
 	call.hush()
 	if err != nil {

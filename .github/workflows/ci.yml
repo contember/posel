@@ -56,3 +56,13 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" ./...
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag posel .
+      - name: The image starts as it is meant to run
+        run: docker run --rm --read-only --cap-drop ALL --volume "$PWD/examples:/etc/posel:ro" posel check --config /etc/posel/posel.yaml

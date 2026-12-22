@@ -17,7 +17,7 @@ bin/posel check --config examples/posel.yaml
 bin/posel run --config examples/posel.yaml
 ```
 
-`examples/posel.yaml` is the operator's file: ports, certificates, where secrets come from and which hosts may be called at all. `examples/mail.yaml` is a spec: who may call what. The commands `plan`, `apply`, `rollback`, `pause`, `resume`, `explain` and others talk to a running instance over mutual TLS; `posel --help` lists them.
+`examples/posel.yaml` is the operator's file: ports, certificates, where secrets come from and which hosts may be called at all. `examples/mail.yaml` is a spec: who may call what. `docker build .` makes an image; see [Running it](docs/how-it-works.md#running-it). The commands `plan`, `apply`, `rollback`, `pause`, `resume`, `explain` and others talk to a running instance over mutual TLS; `posel --help` lists them.
 
 ## Development
 
@@ -33,7 +33,7 @@ docker run -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local
 POSEL_TEST_DYNAMODB=http://127.0.0.1:8000 go test ./...
 ```
 
-Dependencies are updated by hand: Go and its modules in `go.mod`, the actions and `govulncheck` in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
+Dependencies are updated by hand: Go and its modules in `go.mod`, the base images in `Dockerfile`, and the actions, `govulncheck` and DynamoDB Local in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
 
 ## License
 

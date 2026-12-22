@@ -50,6 +50,8 @@ type Upstream struct {
 	// AnswerTypes are the media types, besides JSON, whose bodies the application gets. Of any other answer it gets the
 	// status alone: an error page may spell the credential in a way that no mask knows.
 	AnswerTypes []string `json:"answerTypes,omitempty"`
+	// Calls bounds how many calls go out. Without it nothing does.
+	Calls *Calls `json:"calls,omitempty"`
 }
 
 // Grant allows one principal one operation. Everything it does not name is refused.
@@ -184,6 +186,11 @@ func (u *Upstream) check() error {
 	}
 	if u.MaxBody != nil && *u.MaxBody < 1 || u.AnswerTimeout != nil && *u.AnswerTimeout <= 0 {
 		return errors.New("maxBody and answerTimeout must be above zero; leave them out for the default")
+	}
+	if u.Calls != nil {
+		if err := u.Calls.check(); err != nil {
+			return err
+		}
 	}
 	for _, status := range u.Refusals {
 		// A 5xx speaks for a server that failed, maybe after it had done its work, and a 408 for one that gave up waiting.

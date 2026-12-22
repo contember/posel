@@ -4,6 +4,8 @@ kind: Bootstrap
 listen: 127.0.0.1:8443
 tls: {certificate: "file://server#certificate", key: "file://server#key"}
 gracePeriod: 20s
+# Where the platform asks whether the instance is ready.
+health: 127.0.0.1:8081
 # How long a caller may take to send a request or to accept a part of the answer.
 callerTimeout: 30s
 providers:
