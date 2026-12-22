@@ -290,6 +290,7 @@ func TestBootstrapIsStrict(t *testing.T) {
 		"no spec":            {"spec: ", "# ", "spec or management"},
 		"number for a time":  {"logLevel: DEBUG", "logLevel: DEBUG\ngracePeriod: 5", "a duration is text"},
 		"unknown provider":   {"module: file", "module: vault", "vault"},
+		"no host":            {"['*.example.com']", "[]", "allowedHosts is empty"},
 		"bad address range":  {"127.0.0.0/8", "127.0.0.0/99", "allowPrivate"},
 		"spec does not load": {"*.example.com", "*.example.org", "allows"},
 	} {

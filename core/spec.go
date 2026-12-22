@@ -41,8 +41,8 @@ type Upstream struct {
 	Auth   []json.RawMessage `json:"auth,omitempty"`
 	// Body names the format the grants' body rules are written for.
 	Body          json.RawMessage `json:"body,omitempty"`
-	MaxBody       int64           `json:"maxBody,omitempty"`
-	AnswerTimeout Duration        `json:"answerTimeout,omitempty"`
+	MaxBody       *int64          `json:"maxBody,omitempty"`
+	AnswerTimeout *Duration       `json:"answerTimeout,omitempty"`
 }
 
 // Grant allows one principal one operation. Everything it does not name is refused.
@@ -171,8 +171,8 @@ func (u *Upstream) check() error {
 	if _, err := ParseOrigin(u.Origin); err != nil {
 		return err
 	}
-	if u.MaxBody < 0 || u.AnswerTimeout < 0 {
-		return errors.New("a limit is negative")
+	if u.MaxBody != nil && *u.MaxBody < 1 || u.AnswerTimeout != nil && *u.AnswerTimeout <= 0 {
+		return errors.New("maxBody and answerTimeout must be above zero; leave them out for the default")
 	}
 	return nil
 }

@@ -231,13 +231,25 @@ func (s *Store) Revisions(p Page) ([]Revision, error) { return page[Revision](s,
 
 func (s *Store) AuditLog(p Page) ([]AuditRecord, error) { return page[AuditRecord](s, bAudit, p) }
 
+// readSuspension refuses a stop it does not understand. A stop that is listed and stops nothing would be worse than an
+// instance that does not start.
+func readSuspension(raw []byte) (x core.Suspension, err error) {
+	if err = core.DecodeJSON(raw, &x); err == nil && len(x.Forms) == 0 {
+		err = errors.New("it names nothing")
+	}
+	if err != nil {
+		return x, fmt.Errorf("a stored suspension cannot be read: %w", err)
+	}
+	return x, nil
+}
+
 // Suspensions are those in force.
 func (s *Store) Suspensions() ([]core.Suspension, error) {
 	out := []core.Suspension{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		return tx.Bucket(bSuspensions).ForEach(func(_, raw []byte) error {
-			var x core.Suspension
-			if err := json.Unmarshal(raw, &x); err != nil {
+			x, err := readSuspension(raw)
+			if err != nil {
 				return err
 			}
 			if !x.Expired() {
@@ -253,8 +265,8 @@ func (s *Store) Suspensions() ([]core.Suspension, error) {
 func dropExpired(b *bbolt.Bucket) error {
 	var ended [][]byte
 	err := b.ForEach(func(key, raw []byte) error {
-		var x core.Suspension
-		if err := json.Unmarshal(raw, &x); err != nil {
+		x, err := readSuspension(raw)
+		if err != nil {
 			return err
 		}
 		if x.Expired() {

@@ -81,6 +81,12 @@ func TestEmptyLimitsAreRefused(t *testing.T) {
 			t.Errorf("%s: %v, want %q", rules, err, want)
 		}
 	}
+	for _, limit := range []string{"maxBody: 0", "maxBody: -1", "answerTimeout: 0s", "answerTimeout: -1s"} {
+		doc := strings.Replace(withRules(""), "answerTimeout: 60s", limit, 1)
+		if _, err := ParseSpec([]byte(doc)); err == nil || !strings.Contains(err.Error(), "above zero") {
+			t.Errorf("%s: %v", limit, err)
+		}
+	}
 	// An empty pattern allows only an empty value.
 	spec, err := ParseSpec([]byte(withRules(`fields: {a: {pattern: ""}}`)))
 	if err != nil {

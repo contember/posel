@@ -17,7 +17,7 @@ import (
 
 // Network belongs to the bootstrap: it bounds where any spec can send a request.
 type Network struct {
-	// AllowedHosts are patterns such as `*.example.com`. Empty means any public host.
+	// AllowedHosts are patterns such as `*.example.com`. Absent means any public host.
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
 	// AllowPrivate lists address ranges that are reachable although they are not public.
 	AllowPrivate []string `json:"allowPrivate,omitempty"`
@@ -31,6 +31,9 @@ type Network struct {
 }
 
 func (n *Network) provision() error {
+	if n.AllowedHosts != nil && len(n.AllowedHosts) == 0 {
+		return errors.New("allowedHosts is empty: name the hosts, or leave it out to allow every public one")
+	}
 	for _, cidr := range n.AllowPrivate {
 		p, err := netip.ParsePrefix(cidr)
 		if err != nil {

@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -81,7 +82,8 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	u := s.upstreams[name]
 	d.origin = u.Origin
 	if d.Principal, d.identities, f = s.identify(r.WithContext(ctx)); f != nil {
-		return f
+		// A stop of our own may have ended the wait for the issuer's keys.
+		return cmp.Or(cutBefore(ctx), f)
 	}
 	if f := a.brake.check(d); f != nil {
 		return f
@@ -116,11 +118,7 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 	defer release()
 	unreadable := func() *Failure {
 		// The server ends the context too when reading fails, so only a stop of our own counts here.
-		var f *Failure
-		if errors.As(context.Cause(ctx), &f) {
-			return FailBeforeSend(f.Reason)
-		}
-		return RefuseStatus("body-unreadable", http.StatusBadRequest)
+		return cmp.Or(cutBefore(ctx), RefuseStatus("body-unreadable", http.StatusBadRequest))
 	}
 	hasBody, body, err := peek(r)
 	if err != nil {

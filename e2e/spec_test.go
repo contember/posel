@@ -114,6 +114,67 @@ func TestPauseOfAnUnknownName(t *testing.T) {
 	}
 }
 
+// An apply does not cut running calls, so a stream can outlive its place in the spec. It can still be stopped by name.
+func TestStopOfWhatLeftTheSpec(t *testing.T) {
+	w := newWorld(t)
+	w.streamVendors()
+	p := w.controller(options{})
+	revision := 0
+	for _, kind := range []string{"upstream", "grant"} {
+		p.apply(w.streamSpec(), revision)
+		ended := p.stream()
+		p.apply(w.shopSpec(10, ""), revision+1)
+		revision += 2
+		id := strings.TrimSpace(p.ok("operator", "pause", "--"+kind, "stream", "--reason", "incident"))
+		if runs(ended, 3*time.Second) {
+			t.Errorf("the %s is stopped and its stream goes on", kind)
+		}
+		p.ok("operator", "resume", id)
+		p.fails("nothing was stopped", "operator", "pause", "--"+kind, "stream", "--reason", "nothing runs any more")
+	}
+}
+
+// Under stops that come and go no caller gets an empty connection: its client would send the call again.
+func TestStopNeverHidesAnAnswer(t *testing.T) {
+	w := newWorld(t)
+	w.vendor(apiHost, ok)
+	p := w.controller(options{})
+	p.apply(w.apiSpec(""), 0)
+	var callers sync.WaitGroup
+	over := make(chan struct{})
+	for range 8 {
+		callers.Go(func() {
+			c := p.client()
+			defer c.CloseIdleConnections()
+			for {
+				select {
+				case <-over:
+					return
+				default:
+				}
+				req := p.request(ask{method: "POST", host: apiHost, uri: "/v1/items/1/close", header: map[string]string{"Idempotency-Key": "k"}})
+				res, err := c.Do(req)
+				if err != nil {
+					t.Errorf("the caller learned nothing: %v", err)
+					return
+				}
+				_, _ = io.Copy(io.Discard, res.Body)
+				res.Body.Close()
+			}
+		})
+	}
+	for range 15 {
+		p.ok("operator", "resume", strings.TrimSpace(p.ok("operator", "pause", "--upstream", "api", "--reason", "incident")))
+	}
+	close(over)
+	callers.Wait()
+	for line := range strings.SplitSeq(p.log.String(), "\n") {
+		if strings.Contains(line, `"msg":"call"`) && strings.Contains(line, `"status":0`) {
+			t.Fatalf("a call without an answer: %s", line)
+		}
+	}
+}
+
 // Taking the CA away ends what a connection opened before could do.
 func TestManagementConnectionsAreNotKept(t *testing.T) {
 	w := newWorld(t)

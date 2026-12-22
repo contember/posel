@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/contember/posel/core"
 )
@@ -108,7 +109,7 @@ var routes = map[string]route{
 		if err != nil {
 			return nil, err
 		}
-		active, unchanged, changes, err := c.changesTo(spec)
+		active, _, unchanged, changes, err := c.changesTo(spec)
 		if err != nil {
 			return nil, err
 		}
@@ -262,6 +263,8 @@ func (c *Controller) Handler() http.Handler {
 			} else {
 				err = c.reject(AuditRecord{Actor: by, Action: pattern, Result: "forbidden"}, http.StatusForbidden, "the role "+rt.role+" is required")
 			}
+			// The server's limit counts from the request. A change that took longer is made, and its author must learn that.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(core.DefaultCallerTimeout))
 			var p *problem
 			switch {
 			case errors.As(err, &p):

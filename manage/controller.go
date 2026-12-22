@@ -107,21 +107,21 @@ type applied struct {
 	Changes   []string `json:"changes"`
 }
 
-// changesTo describes the way from the stored spec to the next one. A stored spec this binary cannot read must not
-// keep its replacement out.
-func (c *Controller) changesTo(next *core.Spec) (revision int, unchanged bool, lines []string, err error) {
-	revision, current, err := c.store.Current()
+// changesTo describes the way from the stored spec, `current`, to the next one. A stored spec this binary cannot read
+// must not keep its replacement out.
+func (c *Controller) changesTo(next *core.Spec) (revision int, current *core.Spec, unchanged bool, lines []string, err error) {
+	revision, current, err = c.store.Current()
 	if errors.Is(err, errUnreadable) {
-		return revision, false, []string{fmt.Sprintf("! revision %d cannot be read here, so there is no comparison", revision)}, nil
+		return revision, nil, false, []string{fmt.Sprintf("! revision %d cannot be read here, so there is no comparison", revision)}, nil
 	}
 	if err != nil {
-		return 0, false, nil, err
+		return 0, nil, false, nil, err
 	}
 	running, _ := c.app.Active()
 	if unchanged = revision > 0 && current.Hash() == next.Hash(); unchanged && running != revision {
-		return revision, true, []string{fmt.Sprintf("! revision %d is stored and does not run", revision)}, nil
+		return revision, current, true, []string{fmt.Sprintf("! revision %d is stored and does not run", revision)}, nil
 	}
-	return revision, unchanged, Diff(current, next), nil
+	return revision, current, unchanged, Diff(current, next), nil
 }
 
 func (c *Controller) apply(document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
@@ -137,7 +137,7 @@ func (c *Controller) apply(document *core.Spec, expected int, by string, rollbac
 	if err != nil {
 		return nil, reject("invalid", http.StatusUnprocessableEntity, err.Error())
 	}
-	active, unchanged, changes, err := c.changesTo(spec)
+	active, current, unchanged, changes, err := c.changesTo(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +167,10 @@ func (c *Controller) apply(document *core.Spec, expected int, by string, rollbac
 		return nil, err
 	}
 	for i := range suspensions {
+		// The one that is being replaced too: a stop made while it could not be read knows only a name.
+		if current != nil {
+			suspensions[i].Follow(current)
+		}
 		suspensions[i].Follow(spec)
 	}
 	r, err := c.store.Put(spec, suspensions, expected, by, rollbackOf)
@@ -211,7 +215,7 @@ func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
 		c.log.Error("suspending without the spec", "error", err)
 		x.Follow(&core.Spec{})
 		x.Warning = "the stored spec cannot be read, so this stops the name alone: a repaired spec with another name escapes it"
-	} else if !x.Follow(spec) {
+	} else if !x.Follow(spec) && !c.followRunning(x, spec) {
 		// In an incident a mistyped name must not look like a stop.
 		return nil, c.reject(AuditRecord{Actor: by, Action: "suspend", Target: q.Kind + "/" + q.Target, Result: "unknown", Reason: q.Reason},
 			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", q.Kind, q.Target))
@@ -220,6 +224,14 @@ func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
 		return nil, err
 	}
 	return x, c.publish()
+}
+
+// followRunning is for a target that has left the spec and still has calls in progress.
+func (c *Controller) followRunning(x *suspended, spec *core.Spec) bool {
+	forms := c.app.Running(x.Kind, x.Target)
+	x.Forms = append(x.Forms, forms...)
+	x.Follow(spec)
+	return len(forms) > 0
 }
 
 func (c *Controller) resume(id, by string) error {

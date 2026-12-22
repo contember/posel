@@ -1,10 +1,16 @@
 package manage
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -220,7 +226,7 @@ func TestExpiredStopsAndPages(t *testing.T) {
 	}
 	past := time.Now().Add(-time.Minute)
 	for n := range 250 {
-		if err := i.store.Suspend(core.Suspension{ID: fmt.Sprintf("s%03d", n), Kind: "upstream", Target: "shop", By: "olga", Expires: &past}); err != nil {
+		if err := i.store.Suspend(core.Suspension{ID: fmt.Sprintf("s%03d", n), Kind: "upstream", Target: "shop", Forms: []core.Form{{Name: "shop"}}, By: "olga", Expires: &past}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -253,5 +259,86 @@ func TestExpiredStopsAndPages(t *testing.T) {
 	}
 	if list, err := i.store.AuditLog(Page{Before: 9999, Limit: 1}); err != nil || len(list) != 1 || list[0].Seq != 252 {
 		t.Errorf("%v %v", list, err)
+	}
+}
+
+// A stop made while the spec could not be read knows a name only. The first apply after that gives it the rest.
+func TestStopWithoutTheSpecSurvivesARename(t *testing.T) {
+	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	if _, err := i.apply(spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.store.Suspend(core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "olga", Forms: []core.Form{{Name: "shop"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.apply(spec(t, "store", "shop.example.com"), 1, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if !i.stopped(t, "store") {
+		t.Fatal("the stop lost its target")
+	}
+}
+
+// A stored stop in a form this binary does not know must not be listed and ignored.
+func TestUnknownStopsKeepTheInstanceDown(t *testing.T) {
+	for name, raw := range map[string]string{
+		"another form": `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","place":"https://shop.example.com","at":"2026-03-01T00:00:00Z"}`,
+		"no forms":     `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","at":"2026-03-01T00:00:00Z"}`,
+	} {
+		i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+		if err := i.store.db.Update(func(tx *bbolt.Tx) error { return tx.Bucket(bSuspensions).Put([]byte("x"), []byte(raw)) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := i.Restore(); err == nil || !strings.Contains(err.Error(), "suspension") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+type slowStore struct{}
+
+func (slowStore) Fetch(context.Context, string) ([]byte, error) {
+	time.Sleep(400 * time.Millisecond)
+	return []byte("value"), nil
+}
+
+// A change that takes longer than the server's limit is made, and its author learns that.
+func TestSlowChangeIsAnswered(t *testing.T) {
+	core.Register("secrets.test_slow", func() any { return new(slowStore) })
+	app, err := core.New(core.Config{Providers: map[string]json.RawMessage{"slow": []byte(`{"module":"test_slow"}`)}}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const olga = "spiffe://example.org/people/olga"
+	c, err := NewController(app, store, map[string][]string{olga: {Operator}}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close(); app.Close() })
+	s := spec(t, "shop", "shop.example.com")
+	s.Upstreams["shop"].Auth = []json.RawMessage{[]byte(`{"module":"bearer","token":"slow://x"}`)}
+	if _, err := c.apply(s, 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	handler := c.Handler()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		who, _ := url.Parse(olga)
+		r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{}}, PeerCertificates: []*x509.Certificate{{URIs: []*url.URL{who}}}}
+		handler.ServeHTTP(w, r)
+	}))
+	server.Config.WriteTimeout = 200 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	res, err := http.Post(server.URL+"/v1/refresh", "application/json", strings.NewReader(`{"upstream":"shop"}`))
+	if err != nil {
+		t.Fatalf("the answer is lost: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Error(res.Status)
 	}
 }

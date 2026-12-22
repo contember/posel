@@ -216,6 +216,30 @@ func (b *brake) decide(c *running, d *Decision) *Failure {
 	return b.covering(d)
 }
 
+// cutBefore is the failure of a call that a stop of our own ended before it was sent, nil when none did.
+func cutBefore(ctx context.Context) *Failure {
+	var f *Failure
+	if errors.As(context.Cause(ctx), &f) {
+		return FailBeforeSend(f.Reason)
+	}
+	return nil
+}
+
+// running lists what the running calls know a thing by. It may have left the spec while they go on.
+func (b *brake) running(kind, name string) (out []Form) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for c := range b.calls {
+		if c.decision == nil {
+			continue
+		}
+		if f := c.decision.form(kind); f.Name == name && !slices.ContainsFunc(out, func(have Form) bool { return reflect.DeepEqual(have, f) }) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // CutReason says why a call's context ended: an operator's stop, a time limit, or the caller who went away.
 func CutReason(ctx context.Context) string {
 	var f *Failure
@@ -224,6 +248,9 @@ func CutReason(ctx context.Context) string {
 	}
 	return "caller-gone"
 }
+
+// Running lists the names and shapes of a thing as the calls in progress know it.
+func (a *App) Running(kind, name string) []Form { return a.brake.running(kind, name) }
 
 // SetSuspensions replaces the operators' decisions and ends the running calls they cover. It returns how many of
 // those may still write to their vendor.

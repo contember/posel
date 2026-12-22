@@ -231,8 +231,8 @@ func (s *Snapshot) judgeBody(names []string, u *builtUpstream, contentType strin
 }
 
 func (b *builtUpstream) maxBody() int64 {
-	if b.MaxBody == 0 {
+	if b.MaxBody == nil {
 		return defaultMaxBody
 	}
-	return b.MaxBody
+	return *b.MaxBody
 }

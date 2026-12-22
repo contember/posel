@@ -35,9 +35,9 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	timeout := time.Duration(u.AnswerTimeout)
-	if timeout == 0 {
-		timeout = 30 * time.Second
+	timeout := 30 * time.Second
+	if u.AnswerTimeout != nil {
+		timeout = time.Duration(*u.AnswerTimeout)
 	}
 	t := &transport{app: ctx.App, origin: origin, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	for _, raw := range u.Auth {
@@ -217,25 +217,24 @@ func (p *patient) Read(b []byte) (int, error) {
 	return p.ReadCloser.Read(b)
 }
 
-// deliver passes the answer on. The header goes out at once: a caller that saw nothing of an answer may send the call
-// again. An answer of unknown length may be a stream, so its parts go out as they come.
+// deliver passes the answer on. The header goes out at once and whatever has happened to the call since: a caller that
+// saw nothing of an answer may send the call again. A stop ends the body. An answer of unknown length may be a stream,
+// so its parts go out as they come.
 func deliver(ctx context.Context, w *recorder, res *http.Response) error {
 	defer res.Body.Close()
-	// Only a deadline in the past frees a write to a caller that has stopped reading.
-	release := onEnd(ctx, func() { _ = w.connection.SetWriteDeadline(time.Unix(1, 0)) })
-	defer release()
 	for name, values := range res.Header {
 		w.Header()[name] = values
 	}
 	w.Header().Set(HeaderResult, string(Answered))
-	out := &delivery{ctx: ctx, to: w, eager: res.ContentLength < 0}
-	if err := out.ready(); err != nil {
-		return err
-	}
+	w.extend()
 	w.WriteHeader(res.StatusCode)
 	if err := w.connection.Flush(); err != nil {
 		return err
 	}
+	// Only a deadline in the past frees a write to a caller that has stopped reading.
+	release := onEnd(ctx, func() { _ = w.connection.SetWriteDeadline(time.Unix(1, 0)) })
+	defer release()
+	out := &delivery{ctx: ctx, to: w, eager: res.ContentLength < 0}
 	if _, err := io.Copy(out, onlyReader{res.Body}); err != nil {
 		return err
 	}

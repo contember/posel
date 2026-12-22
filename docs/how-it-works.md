@@ -38,7 +38,7 @@ Every answer of Posel has `X-Posel-Result`:
 - The **bootstrap** belongs to the operator: ports, certificates, secret stores and the hosts and address ranges that may be called at all. It is read once, at the start.
 - The **spec** belongs to the deployer: trusts, principals, upstreams and grants. It names secrets by reference, such as `file://mail` or `aws://app/mail#key`, and never holds a value. An instance takes it from a file named in the bootstrap or, with management on, from the management API.
 
-Unknown fields, modules and secret stores are errors in both. So is everything that two readers could take differently: a key without a value, an empty `in` or `fields`, a number in other than plain decimal form, anchors and aliases.
+Unknown fields, modules and secret stores are errors in both. So is everything that two readers could take differently: a key without a value, an empty `in`, `fields` or `allowedHosts`, a `maxBody` or `answerTimeout` of zero, a number in other than plain decimal form, anchors and aliases.
 
 The spec has one canonical form. It is checked, stored and activated in that form, so a restart cannot change what is allowed.
 
@@ -58,9 +58,9 @@ Revisions, suspensions and the audit are in one file. One process can have it op
 - A rollback applies an old spec as a new revision.
 - An apply or a rollback does not cut running calls. An open stream goes on under the rules it started with.
 - An apply of the stored revision starts it when it does not run, for example after a start with another bootstrap.
-- A suspension needs a target that exists; a mistyped name is an error.
-- A suspension is kept apart from the spec. It survives applies, rollbacks and restarts, and remembers every name and shape its target has had, so edits one after another do not lose it. A principal that takes over an identity of a suspended one is suspended as a whole. When the stored spec does not run, suspensions still hold and can be changed.
-- A suspension also cuts running calls. One the vendor may already have ends as `maybe-sent`; an answer that has begun is broken off. It is confirmed when none of those calls can still write to a vendor, or after 2 seconds.
+- A suspension needs a target in the spec or one that a running call still uses; a mistyped name is an error.
+- A suspension is kept apart from the spec. It survives applies, rollbacks and restarts, and remembers every name and shape its target has had, so edits one after another do not lose it. A principal that takes over an identity of a suspended one is suspended as a whole. When the stored spec does not run, suspensions still hold and can be changed. A stored suspension that this version cannot read keeps Posel from starting.
+- A suspension also cuts running calls. One the vendor may already have ends as `maybe-sent`; an answer that has begun is broken off. It is confirmed when none of those calls can still begin at a vendor, or after 2 seconds. A vendor that answers before it has taken the whole request may get a little more of that one.
 - `refresh` fails when any of the secrets could not be read. The last value stays in use.
 - `audit` and `revisions` list the newest first, 100 at a time; `--before` continues.
 
