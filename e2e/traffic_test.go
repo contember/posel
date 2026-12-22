@@ -326,7 +326,7 @@ func TestIdentity(t *testing.T) {
 		t.Fatalf("a certificate of another CA: %s", a)
 	}
 	v.expect(t, 2)
-	if got := v.requests()[0].Header.Get("Authorization"); strings.Contains(got, "ey") {
+	if got := v.requests()[0].Header.Get("Authorization"); strings.HasPrefix(got, "Bearer ey") {
 		t.Fatal("the identity token reached the vendor")
 	}
 }

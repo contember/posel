@@ -25,7 +25,9 @@ type bank struct {
 	events []bankEvent
 }
 
+// of waits a moment first: the mock reports through a pipe, which may be slower than its answer.
 func (b *bank) of(kind string) (out []bankEvent) {
+	time.Sleep(50 * time.Millisecond)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, e := range b.events {
