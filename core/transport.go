@@ -281,7 +281,7 @@ func (t *Transport) send(in *http.Request, call *Call, conns *connections) (*htt
 	if err != nil {
 		stop()
 		cancel()
-		return nil, classify(err, connected.Load())
+		return nil, classify(in.Context(), err, connected.Load())
 	}
 	res.Body = &closeHook{ReadCloser: res.Body, after: func() { stop(); cancel() }}
 	return res, nil
@@ -300,7 +300,7 @@ func (c *closeHook) Close() error {
 }
 
 // classify needs only one fact to say "not sent": no connection was ever ready to carry the request.
-func classify(err error, connected bool) *Failure {
+func classify(ctx context.Context, err error, connected bool) *Failure {
 	reason := "connection"
 	var op *net.OpError
 	var timeout net.Error
@@ -314,7 +314,7 @@ func classify(err error, connected bool) *Failure {
 		// A TLS alert. After a finished handshake it answers the certificate the server asked for later.
 		reason = "certificate"
 	case errors.Is(err, context.Canceled):
-		reason = "caller-gone"
+		reason = cutReason(ctx)
 	case errors.As(err, &timeout) && timeout.Timeout():
 		reason = "timeout"
 	}

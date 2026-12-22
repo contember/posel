@@ -47,6 +47,7 @@ type App struct {
 
 	suspensions atomic.Pointer[[]Suspension]
 	// validUntil is when the operators' decisions known here get too old; nil without an external source.
+	running    running
 	validUntil atomic.Pointer[time.Time]
 }
 
@@ -238,11 +239,66 @@ func (s *Suspension) covers(d *Decision) bool {
 	return true
 }
 
-// SetSuspensions replaces the operators' decisions. validUntil bounds how long they may be trusted without news.
+// SetSuspensions replaces the operators' decisions and cuts the running calls they cover. validUntil bounds how long
+// they may be trusted without news; past it every running call is cut too, since one may have been suspended unseen.
 func (a *App) SetSuspensions(list []Suspension, validUntil *time.Time) {
 	list = slices.Clone(list)
 	a.suspensions.Store(&list)
 	a.validUntil.Store(validUntil)
+	a.cut()
+	a.running.Lock()
+	defer a.running.Unlock()
+	if a.running.stale != nil {
+		a.running.stale.Stop()
+		a.running.stale = nil
+	}
+	if validUntil != nil {
+		a.running.stale = time.AfterFunc(time.Until(*validUntil)+time.Millisecond, a.cut)
+	}
+}
+
+// running are the calls in progress, so that a suspension is a brake and not only a closed gate.
+type running struct {
+	sync.Mutex
+	calls map[*Decision]context.CancelCauseFunc
+	stale *time.Timer
+}
+
+// track registers a call. The caller checks `blocked` after it: a suspension made in between is seen by one or the
+// other.
+func (a *App) track(ctx context.Context, d *Decision) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	a.running.Lock()
+	defer a.running.Unlock()
+	if a.running.calls == nil {
+		a.running.calls = map[*Decision]context.CancelCauseFunc{}
+	}
+	a.running.calls[d] = cancel
+	return ctx, func() {
+		a.running.Lock()
+		delete(a.running.calls, d)
+		a.running.Unlock()
+		cancel(nil)
+	}
+}
+
+func (a *App) cut() {
+	a.running.Lock()
+	defer a.running.Unlock()
+	for d, cancel := range a.running.calls {
+		if f := a.blocked(d); f != nil {
+			cancel(f)
+		}
+	}
+}
+
+// cutReason says why a call's context ended: an operator's stop, or the caller who went away.
+func cutReason(ctx context.Context) string {
+	var f *Failure
+	if errors.As(context.Cause(ctx), &f) {
+		return f.Reason
+	}
+	return "caller-gone"
 }
 
 func (a *App) blocked(d *Decision) *Failure {

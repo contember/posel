@@ -242,3 +242,78 @@ func TestCaddyAdminHasNoRoles(t *testing.T) {
 		t.Fatalf("read %s", raw)
 	}
 }
+
+// A stop is a brake: it also ends what is running. A payment in progress is reported as "maybe sent", because nobody
+// can take back what the vendor has already read; calls of other integrations go on.
+func TestSuspensionCutsRunningCalls(t *testing.T) {
+	w := newWorld(t)
+	w.streamVendors()
+	release := make(chan struct{})
+	defer close(release)
+	pay := w.vendor("pay.example.com", func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+		respond(rw, 200, `{}`)
+	})
+	loginAsked := make(chan struct{}, 1)
+	w.vendor("slow-login.example.com", func(rw http.ResponseWriter, r *http.Request) {
+		loginAsked <- struct{}{}
+		<-release
+		respond(rw, 200, `{"access_token":"x","expires_in":60}`)
+	})
+	w.secret("pay", unique("key"))
+	spec := strings.Replace(w.streamUpstream(w.streamSpec()), "upstreams:\n", `upstreams:
+  pay: {origin: https://pay.example.com, auth: [{module: bearer, token: "file://pay"}], body: {module: json}}
+  late: {origin: https://pay.example.com:8443, auth: [{module: oauth2_refresh, url: https://slow-login.example.com/token, refreshToken: "file://pay"}], body: {module: json}}
+`, 1) + `  pay: {principal: web, upstream: pay, method: POST, path: /payments, fields: {amount: {max: 10}}}
+  late: {principal: web, upstream: late, method: POST, path: /payments, fields: {amount: {max: 10}}}
+`
+	p := w.controller(options{})
+	p.apply(spec, 0)
+	r := w.replica(p, options{name: "replica"}, "2s")
+	eventually(t, "the replica serves", func() bool { return r.get(financeHost, "/financing/v1/applications/a-1").status == 200 })
+
+	for _, instance := range []*posel{p, r} {
+		_, stopped := instance.stream()
+		sent, waiting := make(chan answer, 1), make(chan answer, 1)
+		n := len(pay.requests())
+		go func() { sent <- instance.post("pay.example.com", "/payments", `{"amount":1}`) }()
+		go func() { waiting <- instance.post("pay.example.com:8443", "/payments", `{"amount":1}`) }()
+		eventually(t, "the payment is with the vendor", func() bool { return len(pay.requests()) == n+1 })
+		<-loginAsked
+
+		var ids []string
+		for _, what := range [][]string{{"--upstream", "pay"}, {"--grant", "late"}} {
+			ids = append(ids, strings.TrimSpace(p.ok("operator", append([]string{"pause", "--reason", "incident"}, what...)...)))
+		}
+		(<-sent).want(t, 504, "maybe-sent", "suspended")
+		(<-waiting).want(t, 502, "not-sent", "suspended")
+		if !runs(stopped, 300*time.Millisecond) {
+			t.Fatal("a stop of one integration cut another")
+		}
+		started := time.Now()
+		ids = append(ids, strings.TrimSpace(p.ok("operator", "pause", "--upstream", "stream", "--reason", "incident")))
+		select {
+		case <-stopped:
+			t.Logf("%s: the stream ended %s after the operator pressed enter", map[*posel]string{p: "controller", r: "replica"}[instance], time.Since(started).Round(time.Millisecond))
+		case <-time.After(3 * time.Second):
+			t.Fatal("the stream outlived the stop")
+		}
+		if n := len(pay.requests()) - n; n != 1 {
+			t.Fatalf("the vendor got %d payments", n)
+		}
+		for _, id := range ids {
+			p.ok("operator", "resume", id)
+		}
+		eventually(t, "the stream is open again", func() bool { return r.get(streamHost, "/slow").status == 200 })
+	}
+
+	// A replica that no longer hears of stops cuts its running calls at its limit too.
+	_, stopped := r.stream()
+	p.stop()
+	select {
+	case <-stopped:
+	case <-time.After(6 * time.Second):
+		t.Fatal("a stream outlived the replica's limit")
+	}
+}

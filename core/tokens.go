@@ -61,7 +61,7 @@ func (t *Tokens) Get(ctx context.Context, key string, exchange func(context.Cont
 		}
 		return r.Val.(Token).Value, nil
 	case <-ctx.Done():
-		return "", FailBeforeSend("caller-gone")
+		return "", FailBeforeSend(cutReason(ctx))
 	}
 }
 

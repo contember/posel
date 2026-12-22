@@ -52,7 +52,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.
 			panic(cut)
 		}
 	}()
-	if err := h.serve(rec, r, d); err != nil {
+	err := h.serve(rec, r, d)
+	if err == nil && !rec.wrote {
+		// Silence would reach the caller as an empty 200.
+		err = FailAfterSend("no-answer")
+	}
+	if err != nil {
 		failure = AsFailure(err)
 		if !rec.wrote {
 			writeFailure(rec, failure)
@@ -131,6 +136,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, d *Decision) err
 			r.Body, d.stream = &limitedBody{ReadCloser: body, left: limit}, true
 		}
 	}
+	ctx, done := h.app.track(r.Context(), d)
+	defer done()
+	r = r.WithContext(ctx)
 	// Judged again with the grant known: a suspension may name the grant.
 	if f := h.app.blocked(d); f != nil {
 		return f
