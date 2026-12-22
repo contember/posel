@@ -19,6 +19,20 @@ func TestExchangeEndsWithTheLastWaiter(t *testing.T) {
 	exchange := func(ctx context.Context) (Token, error) {
 		close(began)
 		<-ctx.Done()
+		// Whoever comes while the cancelled exchange still ends gets one of their own.
+		next := make(chan string, 1)
+		go func() {
+			got, _ := tokens.Get(t.Context(), "k", func(context.Context) (Token, error) { return fresh("next"), nil })
+			next <- got
+		}()
+		select {
+		case got := <-next:
+			if got != "next" {
+				t.Errorf("a new caller got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Error("a new caller waits for the cancelled exchange")
+		}
 		time.Sleep(50 * time.Millisecond)
 		ended.Store(true)
 		return Token{}, ctx.Err()
@@ -61,9 +75,6 @@ func TestExchangeEndsWithTheLastWaiter(t *testing.T) {
 	leaveSecond()
 	if err := <-second; AsFailure(err).Reason != "caller-gone" || !ended.Load() {
 		t.Errorf("%v, ended: %v", err, ended.Load())
-	}
-	if got, err := tokens.Get(t.Context(), "k", func(context.Context) (Token, error) { return fresh("next"), nil }); got != "next" {
-		t.Errorf("%s %v", got, err)
 	}
 }
 
