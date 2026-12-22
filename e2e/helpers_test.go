@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"io"
 	"net/http"
+	"os"
 
 	"go.step.sm/crypto/pemutil"
 )
@@ -27,3 +28,22 @@ func encrypted(key, passphrase string) string {
 }
 
 func body(r *http.Request) string { return string(must(io.ReadAll(r.Body))) }
+
+func (w *world) remove(secret string) {
+	if err := os.Remove(w.path("secrets/" + secret)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// unreadable makes reading fail without the secret being gone.
+func (w *world) unreadable(secret string) {
+	if err := os.Chmod(w.path("secrets/"+secret), 0); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) readable(secret string) {
+	if err := os.Chmod(w.path("secrets/"+secret), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}

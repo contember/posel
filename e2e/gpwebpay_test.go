@@ -43,7 +43,7 @@ grants:
     upstream: cards
     method: POST
     path: /pay-ws/v1/PaymentService
-    operation: getPaymentStatus
+    operation: getPaymentDetail
     fields: {messageId: {}, provider: {in: ["0100"]}, merchantNumber: {in: ["MERCHANT-A", "MERCHANT-B"]}, paymentNumber: {}}
 `
 }
@@ -140,8 +140,14 @@ func TestGPWebpay(t *testing.T) {
 				ns, message, signSHA1(gateway, message, "31", "0"))
 			return
 		}
-		record := map[string]string{"processRefund": "refundRequestResponse", "getPaymentStatus": "paymentStatusResponse"}[q.Operation]
+		record := map[string]string{"processRefund": "refundRequestResponse", "getPaymentDetail": "paymentDetailResponse"}[q.Operation]
 		signed := signSHA1(gateway, message, "11", "REFUNDED", "PENDING_REFUND_SETTLEMENT")
+		if q.Operation == "getPaymentDetail" {
+			// As in the example of the WS API specification 1.18, chapter 4.2.2.3; the composite part is not signed.
+			fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><o:getPaymentDetailResponse %s xmlns:i="http://gpe.cz/gpwebpay/additionalInfo/response/v1"><o:paymentDetailResponse><t:messageId>%s</t:messageId><t:state>7</t:state><t:status>CAPTURED</t:status><t:paymentAmount>10000</t:paymentAmount><t:refundAmount>0</t:refundAmount><t:paymentTime>2016-01-06 16:14:10</t:paymentTime><t:additionalInfoResponse version="4.0"><i:walletDetails>unsigned</i:walletDetails></t:additionalInfoResponse><t:acsResult>A</t:acsResult><t:signature>%s</t:signature></o:paymentDetailResponse></o:getPaymentDetailResponse></s:Body></s:Envelope>`,
+				ns, message, signSHA1(gateway, message, "7", "CAPTURED", "10000", "0", "2016-01-06 16:14:10", "A"))
+			return
+		}
 		state := "11"
 		switch tamper.Load() {
 		case "state":
@@ -170,9 +176,12 @@ func TestGPWebpay(t *testing.T) {
 		t.Fatal("the caller's SOAPAction passed")
 	}
 	lookup := func(merchant string) string {
-		return envelope("getPaymentStatus", "paymentStatusRequest", fieldsXML("messageId", id, "provider", "0100", "merchantNumber", merchant, "paymentNumber", "1449155676896"))
+		return envelope("getPaymentDetail", "paymentDetailRequest", fieldsXML("messageId", id, "provider", "0100", "merchantNumber", merchant, "paymentNumber", "1449155676896"))
 	}
-	send(lookup("MERCHANT-B")).want(t, 200, "answered", "")
+	detail := send(lookup("MERCHANT-B")).want(t, 200, "answered", "")
+	if !strings.Contains(detail.body, "refundAmount>0<") || strings.Contains(detail.body, "unsigned") {
+		t.Fatalf("got %s", detail)
+	}
 	v.expect(t, 2)
 
 	for name, body := range map[string]string{

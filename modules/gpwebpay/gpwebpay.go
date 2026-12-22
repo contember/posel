@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
@@ -56,6 +57,14 @@ var operations = map[string]operation{
 		"paymentStatusRequest", []string{"messageId", "provider", "merchantNumber", "paymentNumber"},
 		"paymentStatusResponse", []string{"messageId", "state", "status", "subStatus"},
 	},
+	"getPaymentDetail": {
+		"paymentDetailRequest", []string{"messageId", "provider", "merchantNumber", "paymentNumber"},
+		"paymentDetailResponse", []string{
+			"messageId", "state", "status", "subStatus", "paymentMethod", "panMasked", "brandName", "paymentAmount", "approveAmount",
+			"captureAmount", "refundAmount", "approveCode", "paymentTime", "approveTime", "lastCaptureTime", "panToken", "panPattern",
+			"panExpiry", "acsResult", "dayToCapture", "traceId", "authResponseCode", "authRRN", "paymentAccountReference", "iasId", "payPalId",
+		},
+	},
 }
 
 var faultFields = []string{"messageId", "primaryReturnCode", "secondaryReturnCode"}
@@ -75,7 +84,7 @@ func (Body) Read(contentType string, body []byte) (*core.Document, error) {
 	if err := core.RequireType(contentType, "text/xml", "application/xml"); err != nil {
 		return nil, err
 	}
-	content, err := soapBody(body)
+	content, err := soapBody(body, false)
 	if err != nil {
 		return nil, err
 	}
@@ -193,14 +202,13 @@ func (s *Signer) Apply(ctx context.Context, call *core.Call) error {
 		return core.FailBeforeSend("signing")
 	}
 	leaves.WriteString("<t:signature>" + base64.StdEncoding.EncodeToString(signature) + "</t:signature>")
-	call.Body = []byte(xml.Header + `<s:Envelope xmlns:s="` + nsSOAP + `" xmlns:o="` + nsOperation + `" xmlns:t="` + nsField + `"><s:Body><o:` + name + `><o:` + op.request + `>` +
-		leaves.String() + `</o:` + op.request + `></o:` + name + `></s:Body></s:Envelope>`)
+	call.Body = envelope(name, op.request, leaves.String())
 	call.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	call.Header.Set("SOAPAction", "")
 	return nil
 }
 
-// Answer passes on only what the gateway signed for this very message. Anything else proves nothing about the refund,
+// Answer writes the answer anew from what the gateway signed, so an unsigned part never looks like a signed one. It passes on only what the gateway signed for this very message. Anything else proves nothing about the refund,
 // so the caller learns that the outcome is unknown.
 func (s *Signer) Answer(call *core.Call, res *http.Response, body []byte) ([]byte, error) {
 	unverified := core.FailAfterSend("answer-unverified")
@@ -220,14 +228,19 @@ func (s *Signer) Answer(call *core.Call, res *http.Response, body []byte) ([]byt
 	if !ok {
 		return nil, unverified
 	}
-	content, err := soapBody(body)
+	content, err := soapBody(body, true)
 	if err != nil {
 		return nil, unverified
 	}
-	record, signed := signedRecord(content, operations[call.Document.Operation], call.Document.Operation)
+	op := operations[call.Document.Operation]
+	record, signed := signedRecord(content, op, call.Document.Operation)
 	if record == nil {
 		return nil, unverified
 	}
+	// The composite parts of a payment detail are outside the signature; they are left out of what the caller gets.
+	record.children = slices.DeleteFunc(record.children, func(e *element) bool {
+		return e.name.Local == "additionalInfoResponse" || e.name.Local == "simpleValueHolder"
+	})
 	values, err := record.leaves(nsField)
 	if err != nil {
 		return nil, unverified
@@ -237,21 +250,38 @@ func (s *Signer) Answer(call *core.Call, res *http.Response, body []byte) ([]byt
 		return nil, unverified
 	}
 	var list []string
+	var leaves strings.Builder
+	leaf := func(name, value string) {
+		leaves.WriteString("<t:" + name + ">")
+		_ = xml.EscapeText(&leaves, []byte(value))
+		leaves.WriteString("</t:" + name + ">")
+	}
 	for _, f := range signed {
 		if v, ok := values[f]; ok {
 			if strings.Contains(v, "|") {
 				return nil, unverified
 			}
 			list = append(list, v)
+			leaf(f, v)
 			delete(values, f)
 		}
 	}
+	leaf("signature", values["signature"])
 	delete(values, "signature")
 	digest := sha1.Sum([]byte(strings.Join(list, "|")))
 	if len(values) > 0 || rsa.VerifyPKCS1v15(key, crypto.SHA1, digest[:], signature) != nil {
 		return nil, unverified
 	}
-	return body, nil
+	if content.name.Local == "Fault" {
+		return []byte(xml.Header + `<s:Envelope xmlns:s="` + nsSOAP + `"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>refused by the gateway</faultstring><detail><o:serviceException xmlns:o="` +
+			nsOperation + `" xmlns:t="` + nsField + `">` + leaves.String() + `</o:serviceException></detail></s:Fault></s:Body></s:Envelope>`), nil
+	}
+	return envelope(call.Document.Operation+"Response", op.response, leaves.String()), nil
+}
+
+func envelope(operation, record, leaves string) []byte {
+	return []byte(xml.Header + `<s:Envelope xmlns:s="` + nsSOAP + `" xmlns:o="` + nsOperation + `" xmlns:t="` + nsField + `"><s:Body><o:` + operation + `><o:` + record + `>` +
+		leaves + `</o:` + record + `></o:` + operation + `></s:Body></s:Envelope>`)
 }
 
 func signedRecord(content *element, op operation, name string) (*element, []string) {
@@ -288,8 +318,8 @@ func (e *element) leaves(namespace string) (map[string]string, error) {
 }
 
 // soapBody parses an envelope and returns the only element of its body.
-func soapBody(data []byte) (*element, error) {
-	root, err := parseXML(data)
+func soapBody(data []byte, attributes bool) (*element, error) {
+	root, err := parseXML(data, attributes)
 	if err != nil {
 		return nil, err
 	}
@@ -308,9 +338,9 @@ func soapBody(data []byte) (*element, error) {
 	return body.children[0], nil
 }
 
-// parseXML reads elements and text only. A DOCTYPE, a comment, a processing instruction or an attribute other than a
-// namespace declaration is an error.
-func parseXML(data []byte) (*element, error) {
+// parseXML reads elements and text only. A DOCTYPE, a comment, a processing instruction and, unless attributes are
+// expected, anything but a namespace declaration among them is an error.
+func parseXML(data []byte, attributes bool) (*element, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	var stack []*element
 	var root *element
@@ -325,7 +355,7 @@ func parseXML(data []byte) (*element, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			for _, a := range t.Attr {
-				if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+				if !attributes && a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
 					return nil, errors.New("unexpected attribute")
 				}
 			}

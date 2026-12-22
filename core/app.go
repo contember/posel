@@ -313,7 +313,43 @@ func (a *App) RefreshUpstream(ctx context.Context, name string) (map[string]stri
 	if spec == nil || spec.Upstreams[name] == nil {
 		return nil, fmt.Errorf("no active upstream %q", name)
 	}
-	raw, err := json.Marshal(spec.Upstreams[name])
+	refs, err := a.references(spec.Upstreams[name])
+	if err != nil {
+		return nil, err
+	}
+	var sources []string
+	for _, ref := range refs {
+		if !slices.Contains(sources, ref.source()) {
+			sources = append(sources, ref.source())
+		}
+	}
+	return a.Secrets.Refresh(ctx, sources), nil
+}
+
+// Unreadable names the references of a spec that give no value now. It warns and does not refuse: one vendor's
+// missing secret must not keep a revision for the others, or a rollback, from being applied.
+func (a *App) Unreadable(ctx context.Context, spec *Spec) ([]string, error) {
+	refs, err := a.references(spec)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, ref := range refs {
+		h, err := a.Secrets.Open(ref.String())
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := h.Get(ctx); err != nil {
+			out = append(out, ref.String())
+		}
+		h.Close()
+	}
+	return out, nil
+}
+
+// references finds the secret references anywhere in a part of a spec, modules' configuration included.
+func (a *App) references(part any) ([]Ref, error) {
+	raw, err := json.Marshal(part)
 	if err != nil {
 		return nil, err
 	}
@@ -321,13 +357,13 @@ func (a *App) RefreshUpstream(ctx context.Context, name string) (map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	var sources []string
+	var out []Ref
 	for _, f := range fields {
-		if ref, err := ParseRef(f.Value); err == nil && a.Providers[ref.Scheme] != nil && !slices.Contains(sources, ref.source()) {
-			sources = append(sources, ref.source())
+		if ref, err := ParseRef(f.Value); err == nil && a.Providers[ref.Scheme] != nil && !slices.Contains(out, ref) {
+			out = append(out, ref)
 		}
 	}
-	return a.Secrets.Refresh(ctx, sources), nil
+	return out, nil
 }
 
 // Modules lists what this binary can do, for the comparison with other instances.

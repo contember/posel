@@ -38,6 +38,13 @@ func ParseRef(s string) (Ref, error) {
 	return Ref{Scheme: u.Scheme, Name: strings.TrimSuffix(u.Host+u.Path, "/"), Field: u.Fragment}, nil
 }
 
+func (r Ref) String() string {
+	if r.Field == "" {
+		return r.source()
+	}
+	return r.source() + "#" + r.Field
+}
+
 func (r Ref) source() string { return r.Scheme + "://" + r.Name }
 
 // Secrets caches secrets in memory and re-reads each on an interval. All fields of one secret come from one read.

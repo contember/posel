@@ -399,7 +399,15 @@ var routes = map[string]route{
 			return nil, err
 		}
 		changes := Diff(current, spec)
-		return applied{Revision: active, Unchanged: len(changes) == 0, Changes: append(changes, a.c.incapable(spec)...)}, nil
+		missing, err := a.c.app.Unreadable(r.Context(), spec)
+		if err != nil {
+			return nil, err
+		}
+		out := applied{Revision: active, Unchanged: len(changes) == 0, Changes: append(changes, a.c.incapable(spec)...)}
+		for _, ref := range missing {
+			out.Changes = append(out.Changes, "! secret "+ref+" cannot be read")
+		}
+		return out, nil
 	}},
 	"POST /v1/apply": {Deployer, func(a *API, r *http.Request, by string) (any, error) {
 		var q applyRequest

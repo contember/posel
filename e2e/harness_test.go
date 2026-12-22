@@ -130,7 +130,7 @@ func newWorld(t *testing.T) *world {
 	w.file("servers.pem", w.servers.pem())
 	w.file("callers.pem", w.callers.pem())
 	w.file("admins.pem", w.admins.pem())
-	proxy := w.servers.issue(time.Hour, proxyHost, "*."+proxyHost, "management.example.com")
+	proxy := w.servers.issue(time.Hour, proxyHost, "*."+proxyHost, "localhost")
 	w.file("posel.crt", proxy.cert)
 	w.file("posel.key", proxy.key)
 	keys := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: w.idKey.Public(), KeyID: "k1", Algorithm: "ES384", Use: "sig"}}}
