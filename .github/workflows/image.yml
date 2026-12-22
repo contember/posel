@@ -4,8 +4,12 @@ on:
     tags: ["v*"]
 permissions:
   contents: read
+concurrency:
+  group: image-${{ github.ref }}
 jobs:
   image:
+    # A tag that is moved later publishes nothing.
+    if: github.event.created
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -23,6 +27,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: A published tag is never replaced
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$RUNNER_TEMP/answer"; then
+            echo "::error::$IMAGE is published already; use a new tag"
+            exit 1
+          fi
+          # Any other answer does not say that the tag is free.
+          grep -q ': not found$' "$RUNNER_TEMP/answer" || { cat "$RUNNER_TEMP/answer"; exit 1; }
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
