@@ -195,8 +195,8 @@ func TestOutcomes(t *testing.T) {
 		case "500":
 			rw.Header().Set("X-Posel-Result", "not-sent")
 			respond(rw, 500, `{"vendor":"error"}`)
-		case "555":
-			respond(rw, 555, `{}`)
+		case "401", "429", "503", "555":
+			respond(rw, must(strconv.Atoi(mode.Load().(string))), `{}`)
 		default:
 			respond(rw, 200, `{}`)
 		}
@@ -349,6 +349,14 @@ func TestLargeBodies(t *testing.T) {
 		}
 	})
 	p := w.start(options{spec: w.apiSpec("")})
+	before := p.peakMemory()
+	defer func() {
+		grew := p.peakMemory() - before
+		t.Logf("a %d MiB answer and a 20 MiB upload raised the peak memory by %d MiB", size>>20, grew>>20)
+		if grew > 40<<20 {
+			t.Errorf("memory grew by %d MiB", grew>>20)
+		}
+	}()
 	res := must(p.client(nil).Do(p.request(ask{method: "GET", host: apiHost, uri: "/v1/1"})))
 	h := sha256.New()
 	n := must(io.Copy(h, res.Body))

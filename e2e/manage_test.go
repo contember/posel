@@ -519,7 +519,15 @@ func TestReplicas(t *testing.T) {
 	p.ok("operator", "resume", id)
 	eventually(t, "both serve again", func() bool { return serves(full) && serves(lite) })
 
-	// A revision it can run brings the refusing one back.
+	// The module arrives with a new binary, and the replica takes the revision it refused.
+	lite.stop()
+	lite = w.replica(p, options{name: "lite"}, "3s")
+	eventually(t, "both run revision 2", func() bool {
+		s := status()
+		return s.Replicas[0].Confirmed && s.Replicas[1].Confirmed && s.Replicas[1].Active == 2 && s.Replicas[1].Rejected == 0
+	})
+	lite.post(shopHost, "/refunds", `{"amount":15}`).want(t, 200, "answered", "")
+
 	p.apply(w.shopSpec(30, ""), 2)
 	eventually(t, "both run revision 3", func() bool { s := status(); return s.Replicas[0].Active == 3 && s.Replicas[1].Active == 3 })
 

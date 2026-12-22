@@ -4,9 +4,11 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	"go.step.sm/crypto/pemutil"
 )
@@ -47,4 +49,17 @@ func (w *world) outageEnds(secret string) {
 	if err := errors.Join(os.Remove(w.path("secrets/"+secret)), os.Rename(w.path("kept-"+secret), w.path("secrets/"+secret))); err != nil {
 		w.t.Fatal(err)
 	}
+}
+
+// peakMemory is the most memory the process has held so far.
+func (p *posel) peakMemory() int {
+	p.w.t.Helper()
+	for _, line := range strings.Split(string(must(os.ReadFile(fmt.Sprintf("/proc/%d/status", p.cmd.Process.Pid)))), "\n") {
+		var kib int
+		if n, _ := fmt.Sscanf(line, "VmHWM: %d kB", &kib); n == 1 {
+			return kib << 10
+		}
+	}
+	p.w.t.Fatal("no VmHWM")
+	return 0
 }
