@@ -159,8 +159,11 @@ func openBehind(t *testing.T, s *Dynamo, before func(action, body string)) *Dyna
 		body := must(io.ReadAll(r.Body))
 		_, action, _ := strings.Cut(r.Header.Get("X-Amz-Target"), ".")
 		before(action, string(body))
-		// It goes on also when its sender has given up.
-		r = r.WithContext(context.WithoutCancel(r.Context()))
+		// It goes on also when its sender has given up. Without a context that can end, the proxy would watch the sender's
+		// connection instead.
+		ctx, end := context.WithCancel(context.WithoutCancel(r.Context()))
+		defer end()
+		r = r.WithContext(ctx)
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		forward.ServeHTTP(w, r)
 	}))
@@ -230,10 +233,15 @@ func TestLateReservation(t *testing.T) {
 					<-arrive
 					// On its own way: the line forwards it only after this returns.
 					go func() {
-						for l, err := a.Limits(context.Background(), "2026-03-01"); early && err == nil && len(l.Reservations) == 0; {
-							l, err = a.Limits(context.Background(), "2026-03-01")
+						defer close(arrived)
+						for end := time.Now().Add(10 * time.Second); early; {
+							if l, err := a.Limits(context.Background(), "2026-03-01"); err == nil && len(l.Reservations) == 1 {
+								return
+							} else if err != nil || time.Now().After(end) {
+								t.Errorf("the reservation did not arrive: %v", err)
+								return
+							}
 						}
-						close(arrived)
 					}()
 				})
 			case action == "PutItem" && strings.Contains(body, pkCancelled) && early:
