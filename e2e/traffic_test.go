@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -217,6 +218,9 @@ func TestHeaders(t *testing.T) {
 		// A vendor that repeats the credential wherever it can.
 		rw.Header().Set("X-Debug", "got "+r.Header.Get("Authorization"))
 		rw.Header().Set("Set-Cookie", "session="+key)
+		rw.Header().Set("Location", "/?key="+url.QueryEscape(key))
+		rw.Header().Set("Etag", key)
+		rw.Header().Set("Retry-After", "7")
 		rw.Header().Set("Trailer", "X-Tail")
 		rw.WriteHeader(200)
 		half := len(key) / 2
@@ -231,8 +235,13 @@ func TestHeaders(t *testing.T) {
 		"X-HTTP-Method-Override": "DELETE", "X_Http_Method_Override": "DELETE", "X-Original-URL": "/admin", "X-Forwarded-For": "1.2.3.4", "X-Forwarded-Host": "x",
 		"Cookie": "a=b", "Proxy-Authorization": "x", "Accept-Encoding": "gzip", "Traceparent": "00-x", "X-Account": "other",
 	}}).want(t, 200, "answered", "")
-	if !strings.HasPrefix(a.body, "echo ***") || !strings.HasSuffix(a.body, "** end") || a.header.Get("Set-Cookie") != "" || strings.Contains(a.header.Get("X-Debug"), key) {
+	if !strings.HasPrefix(a.body, "echo ***") || !strings.HasSuffix(a.body, "** end") || a.header.Get("Retry-After") != "7" || !strings.HasPrefix(a.header.Get("Etag"), "***") {
 		t.Fatalf("got %s %v", a, a.header)
+	}
+	for name := range a.header {
+		if !slices.Contains([]string{"Content-Type", "Date", "Etag", "Retry-After", headerWhat, "X-Posel-Call"}, name) {
+			t.Errorf("the application got the vendor's %s", name)
+		}
 	}
 	got := v.expect(t, 1)[0]
 	want := []string{"Accept-Encoding", "Authorization", "User-Agent"}
@@ -248,6 +257,58 @@ func TestHeaders(t *testing.T) {
 	p.call(ask{method: "POST", host: apiHost, uri: "/v1/items", body: `{"a":1}`, header: map[string]string{"Connection": "content-type"}}).refused(t, "protocol-refused")
 	if !strings.Contains(p.log.String(), "a vendor echoed a credential") {
 		t.Error("the echo is not in the log")
+	}
+}
+
+// Only JSON and the types that the spec names reach the application. Of the rest it learns the status, and that there
+// was more.
+func TestAnswerTypes(t *testing.T) {
+	w := newWorld(t)
+	spec := strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    answerTypes: [application/xml]\n", 1)
+	key := strings.TrimSpace(string(must(os.ReadFile(w.path("secrets/api")))))
+	spelled := strings.NewReplacer("+", "&plus;", "/", "&#0000000047;", "=", "&equals;").Replace(key)
+	var status int
+	var types []string
+	var body string
+	w.vendor(apiHost, func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header()["Content-Type"] = types
+		rw.WriteHeader(status)
+		_, _ = io.WriteString(rw, body)
+	})
+	p := w.start(options{spec: spec})
+	for name, c := range map[string]struct {
+		status int
+		types  []string
+		body   string
+		reason string
+	}{
+		"an error page":        {500, []string{"text/html"}, "<p>" + spelled, "answer-withheld"},
+		"a page that is fine":  {200, []string{"text/html"}, "<p>", "answer-withheld"},
+		"no type":              {200, nil, "{}", "answer-withheld"},
+		"two types":            {200, []string{"application/json", "text/html"}, "{}", "answer-withheld"},
+		"a broken type":        {200, []string{"application/json; ="}, "{}", "answer-withheld"},
+		"JSON in UTF-16":       {200, []string{"application/json; charset=utf-16"}, "{\x00}\x00", "answer-withheld"},
+		"JSON":                 {200, []string{"Application/JSON; charset=UTF-8"}, `{"e":"` + spelled + `"}`, ""},
+		"JSON of another name": {404, []string{"application/problem+json"}, `{}`, ""},
+		"a named type":         {200, []string{"application/xml"}, "<e>" + spelled + "</e>", ""},
+		"nothing":              {200, nil, "", ""},
+		"nothing by status":    {204, nil, "", ""},
+	} {
+		status, types, body = c.status, c.types, c.body
+		a := p.get(apiHost, "/v1/1")
+		want := strings.ReplaceAll(c.body, spelled, strings.Repeat("*", len(spelled)))
+		if c.reason != "" {
+			want = ""
+		}
+		if a.err != nil || a.status != c.status || a.result != "answered" || a.reason != c.reason || a.body != want {
+			t.Errorf("%s: got %s", name, a)
+		}
+		if c.reason != "" && a.header.Get("Content-Type") != "" {
+			t.Errorf("%s: the type of a body that is not there", name)
+		}
+	}
+	if !strings.Contains(p.log.String(), `"reason":"answer-withheld"`) {
+		t.Error("the log does not say it")
 	}
 }
 

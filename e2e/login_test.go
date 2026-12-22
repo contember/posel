@@ -344,9 +344,8 @@ func TestLoginEchoes(t *testing.T) {
 		if err := json.Unmarshal([]byte(a.body), &echo); err != nil || len(echo.Escaped) != 2 {
 			t.Fatalf("%d: %v %s", status, err, a.body)
 		}
-		location, _ := url.QueryUnescape(a.header.Get("Location"))
-		seen := strings.Join(append(append(echo.Plain, echo.Escaped...), location, a.header.Get("X-Seen")), " ")
-		if token == "" || strings.Contains(seen, token) || strings.Contains(seen, password) || !strings.Contains(a.header.Get("X-Seen"), "***") {
+		seen := strings.Join(append(echo.Plain, echo.Escaped...), " ")
+		if token == "" || strings.Contains(seen, token) || strings.Contains(seen, password) || a.header.Get("Location")+a.header.Get("X-Seen") != "" {
 			t.Errorf("%d: the application can read %s", status, seen)
 		}
 	}

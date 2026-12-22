@@ -87,6 +87,8 @@ func FuzzMask(f *testing.F) {
 	f.Add("secret-value-secret-value-1", 7)
 	f.Add(`{"a":"\u0073ecret\u002Dvalue\u002d1"}`, 5)
 	f.Add("a=%73ecret-value%2D1&b=%", 5)
+	f.Add("&#0115;ecret&hyphen;value&#45;&#x31;<", 5)
+	f.Add("secret-value&#451 secret&#45value-1", 5)
 	f.Fuzz(func(t *testing.T, text string, size int) {
 		const secret = "secret-value-1"
 		for name, in := range map[string]io.Reader{"whole": strings.NewReader(text), "bytes": iotest.OneByteReader(strings.NewReader(text)), "halves": iotest.HalfReader(strings.NewReader(text))} {
@@ -98,7 +100,8 @@ func FuzzMask(f *testing.F) {
 			var inJSON string
 			_ = json.Unmarshal([]byte(`"`+out.String()+`"`), &inJSON)
 			inQuery, _ := url.QueryUnescape(out.String())
-			if out.Len() != len(text) || strings.Contains(out.String()+"\n"+inJSON+"\n"+inQuery, secret) {
+			inHTML := html.UnescapeString(out.String())
+			if out.Len() != len(text) || strings.Contains(out.String()+"\n"+inJSON+"\n"+inQuery+"\n"+inHTML, secret) {
 				t.Fatalf("%s: %q became %q", name, text, out.String())
 			}
 			if !strings.Contains(text, secret[:4]) && !strings.ContainsAny(text, escapeStarts) && out.String() != text {
@@ -133,6 +136,10 @@ func TestMaskKnowsEscapes(t *testing.T) {
 		"path, plus as is":   url.PathEscape(secret),
 		"HTML":               html.EscapeString(secret),
 		"HTML, plus, number": strings.Replace(html.EscapeString(secret), "+", "&#x2B;", 1),
+		"HTML, names":        strings.NewReplacer("+", "&plus;", "/", "&sol;", "=", "&equals;", "é", "&eacute;", "&", "&amp;").Replace(secret),
+		"HTML, zeros":        strings.Replace(secret, "+", "&#0000000000043;", 1),
+		"HTML, no semicolon": strings.Replace(secret, "+", "&#43", 1),
+		"HTML in JSON":       strings.NewReplacer("+", `\u0026plus;`, "/", `\u0026#x00002f;`).Replace(inJSON),
 		"mixed":              strings.Replace(strings.Replace(inJSON, "+", "%2b", 1), "/", `\u002f`, 1),
 	} {
 		want := "<" + strings.Repeat("*", len(spelling)) + `>\u002`

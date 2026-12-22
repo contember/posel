@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -24,6 +25,7 @@ type transport struct {
 	origin   *url.URL
 	auths    []Auth
 	refusals []int
+	types    []string
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
@@ -44,7 +46,7 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	if u.AnswerTimeout != nil {
 		timeout = time.Duration(*u.AnswerTimeout)
 	}
-	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
+	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	for _, raw := range u.Auth {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
@@ -190,11 +192,30 @@ func classify(ctx context.Context, err error, connected bool) *Failure {
 	return FailBeforeSend(reason)
 }
 
-// dropped are the headers of one connection, not of the answer, and those a caller has no use for.
-var dropped = []string{
-	"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	"Alt-Svc", "Set-Cookie",
+// answered are the vendor's headers that reach the application. Any other could carry the credential in a spelling that
+// the mask does not know, and the application has no use for it.
+var answered = []string{"Content-Type", "Content-Length", "Content-Language", "Date", "Etag", "Last-Modified", "Retry-After"}
+
+// shown says whether the application gets the body of an answer with this header.
+func (t *transport) shown(h http.Header) bool {
+	types := h.Values("Content-Type")
+	if len(types) != 1 {
+		return false
+	}
+	name, parameters, err := mime.ParseMediaType(types[0])
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parameters["charset"]) {
+	case "", "utf-8", "us-ascii", "iso-8859-1":
+	default:
+		return false // in UTF-16 the mask would find nothing
+	}
+	return name == "application/json" || strings.HasPrefix(name, "application/") && strings.HasSuffix(name, "+json") || slices.Contains(t.types, name)
 }
+
+// answerWithheld is the reason beside `answered` when the application gets no body.
+const answerWithheld = "answer-withheld"
 
 // maxReadAnswer bounds an answer that a module must see whole.
 const maxReadAnswer = 1 << 20
@@ -217,19 +238,6 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 	}
 	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
 		return fail("answer-encoded")
-	}
-	for _, line := range res.Header.Values("Connection") {
-		for name := range strings.SplitSeq(line, ",") {
-			res.Header.Del(strings.TrimSpace(name))
-		}
-	}
-	for _, name := range dropped {
-		res.Header.Del(name)
-	}
-	for name := range res.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-posel-") {
-			delete(res.Header, name)
-		}
 	}
 	outcome = Unknown
 	if t.readers != nil {
@@ -270,6 +278,23 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		}
 		res.Body = &patient{res.Body, limit, t.timeout}
 	}
+	header := http.Header{}
+	for _, name := range answered {
+		if values := res.Header.Values(name); len(values) > 0 {
+			header[name] = values
+		}
+	}
+	// What a module has written anew passes. No body is no secret either, so its lack needs no word.
+	empty := res.ContentLength == 0 || call.Method == http.MethodHead || res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotModified
+	if t.readers == nil && !empty && !t.shown(res.Header) {
+		res.Body.Close()
+		res.Body, res.ContentLength = http.NoBody, 0
+		header.Del("Content-Type")
+		header.Set("Content-Length", "0")
+		header.Set(HeaderReason, answerWithheld)
+		call.broken = answerWithheld
+	}
+	res.Header = header
 	secrets := secretsToMask(call.sensitive)
 	found := func() { call.masked = true }
 	for _, values := range res.Header {

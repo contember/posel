@@ -166,7 +166,7 @@ func TestSilentVendor(t *testing.T) {
 	w.stalling(apiHost, func(c net.Conn) { _, _ = io.ReadFull(c, make([]byte, 100)) })
 	w.stalling("half.example.com", func(c net.Conn) {
 		_, _ = http.ReadRequest(bufio.NewReader(c))
-		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":")
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"a\":")
 	})
 	w.vendor("steady.example.com", func(rw http.ResponseWriter, r *http.Request) {
 		for range 10 {

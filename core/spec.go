@@ -47,6 +47,9 @@ type Upstream struct {
 	// Refusals are the statuses by which this vendor says that it did not carry a call out. They return the amount of a
 	// daily limit; any other error answer proves nothing.
 	Refusals []int `json:"refusals,omitempty"`
+	// AnswerTypes are the media types, besides JSON, whose bodies the application gets. Of any other answer it gets the
+	// status alone: an error page may spell the credential in a way that no mask knows.
+	AnswerTypes []string `json:"answerTypes,omitempty"`
 }
 
 // Grant allows one principal one operation. Everything it does not name is refused.
@@ -172,6 +175,9 @@ func (s *Spec) check() error {
 	return errors.Join(errs...)
 }
 
+// mediaType is one exact type in lower case, without parameters.
+var mediaType = regexp.MustCompile(`^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$`)
+
 func (u *Upstream) check() error {
 	if _, err := ParseOrigin(u.Origin); err != nil {
 		return err
@@ -183,6 +189,11 @@ func (u *Upstream) check() error {
 		// A 5xx speaks for a server that failed, maybe after it had done its work, and a 408 for one that gave up waiting.
 		if status < 400 || status > 499 || status == http.StatusRequestTimeout {
 			return fmt.Errorf("refusals: %d does not prove that nothing happened", status)
+		}
+	}
+	for _, name := range u.AnswerTypes {
+		if !mediaType.MatchString(name) {
+			return fmt.Errorf("answerTypes: %q is not a media type such as application/xml", name)
 		}
 	}
 	return nil

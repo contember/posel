@@ -29,8 +29,12 @@ func secretsToMask(secrets []string) []string {
 // query, and in HTML.
 const escapeStarts = `\%+&`
 
-// longestEscape is the most that one byte of a secret can take: `\u002b` in JSON, `&#x0002b;` in HTML.
-const longestEscape = 10
+const (
+	// longestEntity leaves room for the longest name in HTML, which has 33 characters, and for zeros before a number.
+	longestEntity = 40
+	// longestEscape is the most that one byte of a secret can take: an entity whose `&` is written as `\u0026`.
+	longestEscape = longestEntity + 5
+)
 
 // spelled finds the secret at the start of data, whatever mix of escapes spells it, and says how much of data it takes;
 // 0 when it is not there. More says that it may be there once more of the data has come.
@@ -62,6 +66,13 @@ func spelled(data []byte, secret string) (length int, more bool) {
 		}
 		text, taken, cut := unescape(rest)
 		more = more || cut
+		if text == "&" {
+			length, cut := anyEntity(rest[taken:])
+			if more = more || cut; length > 0 {
+				_, size := utf8.DecodeRuneInString(want)
+				step(taken+length, size)
+			}
+		}
 		if text != "" && strings.HasPrefix(want, text) {
 			step(taken, len(text))
 		}
@@ -69,7 +80,8 @@ func spelled(data []byte, secret string) (length int, more bool) {
 	return length, more
 }
 
-// unescape reads one escape and says what it stands for and how long it is. Cut means that the data ends inside it.
+// unescape reads one character of JSON or a URL, escaped or an `&`, and says what it stands for and how long it is. Cut
+// means that the data ends inside it.
 func unescape(data []byte) (text string, taken int, cut bool) {
 	hex := func(from, digits int) (n uint64, ok, cut bool) {
 		have := data[min(from, len(data)):min(from+digits, len(data))]
@@ -82,6 +94,8 @@ func unescape(data []byte) (text string, taken int, cut bool) {
 	switch data[0] {
 	case '+':
 		return " ", 1, false
+	case '&':
+		return "&", 1, false
 	case '%':
 		n, ok, cut := hex(1, 2)
 		if ok {
@@ -115,27 +129,22 @@ func unescape(data []byte) (text string, taken int, cut bool) {
 			return string(r), 12, false
 		}
 		return "", 0, cut
-	case '&':
-		name, _, ended := bytes.Cut(data[1:min(len(data), longestEscape)], []byte(";"))
-		if !ended {
-			return "", 0, len(data) < longestEscape && entityStart.Match(name)
-		}
-		if s := map[string]string{"amp": "&", "lt": "<", "gt": ">", "quot": `"`, "apos": "'"}[string(name)]; s != "" {
-			return s, len(name) + 2, false
-		}
-		number, ok := strings.CutPrefix(string(name), "#")
-		base := 10
-		if strings.HasPrefix(strings.ToLower(number), "x") {
-			number, base = number[1:], 16
-		}
-		if n, err := strconv.ParseUint(number, base, 21); ok && err == nil {
-			return string(rune(n)), len(name) + 2, false
-		}
 	}
 	return "", 0, false
 }
 
-var entityStart = regexp.MustCompile(`^#?[0-9A-Za-z]*$`)
+var (
+	// A number needs no semicolon at its end.
+	entity      = regexp.MustCompile(`^(#[0-9]+;?|#[xX][0-9A-Fa-f]+;?|[0-9A-Za-z]+;)`)
+	entityStart = regexp.MustCompile(`^(#[0-9]*|#[xX][0-9A-Fa-f]*|[0-9A-Za-z]*)$`)
+)
+
+// anyEntity says how long the HTML reference is whose `&` is just before data. What it stands for is not asked: HTML has thousands of
+// names and any number of zeros before a number.
+func anyEntity(data []byte) (taken int, cut bool) {
+	data = data[:min(len(data), longestEntity)]
+	return len(entity.Find(data)), len(data) < longestEntity && entityStart.Match(data)
+}
 
 func mayStart(c byte, secret string) bool {
 	return c == secret[0] || strings.IndexByte(escapeStarts, c) >= 0

@@ -8,7 +8,7 @@
 4. A grant must match the principal, upstream, method, path, query and every field of the body. What no grant names is refused.
 5. Suspensions are checked.
 6. Posel writes the request anew with a short list of the caller's headers, adds the credential and sends it once. It never repeats a request and never follows a redirect.
-7. The answer passes with the credential masked.
+7. The answer passes with the credential masked: the status, a short list of headers and the body, if it is JSON or of a type that the upstream names.
 
 ## What the application learns
 
@@ -24,6 +24,7 @@ Every answer of Posel has `X-Posel-Result`:
 `X-Posel-Reason` says why. `X-Posel-Call` identifies the call in the log. The application may send its own, 16 to 64 hexadecimal digits and hyphens. A connection that breaks without `X-Posel-Result` counts as `maybe-sent`.
 
 - An answer that breaks off begins with `answered` and its connection breaks before the end. It never looks complete.
+- `answered` with the reason `answer-withheld` means that the vendor sent a body of another type, such as an error page in HTML. The status is the vendor's, the body is empty.
 - A result speaks about one attempt. A `refused` or `not-sent` that follows a `maybe-sent` of the same operation does not mean that the operation did not happen. Where a grant has a daily limit, Posel knows its operations and says `already-sent` instead.
 - Switch off your HTTP client's own retries for writes. Posel sends a call once, but it cannot know that two calls are one.
 - A request that is not valid HTTP gets 400, 417, 431, 501 or 505 from the HTTP server without `X-Posel-Result`. Nothing was sent.
@@ -153,7 +154,8 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 ## Limits
 
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
-- Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can.
+- Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type, or in an encoding such as UTF-16, never passes.
+- Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
 - Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
 - `min` and `max` compare numbers, so they let a fraction through. Where only whole units make sense, add `pattern: '\d+'`.

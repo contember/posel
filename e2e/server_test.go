@@ -26,7 +26,7 @@ func (w *world) streamSpec() string {
   slow: {principal: web, upstream: stream, method: GET, path: /slow}
   pay: {principal: web, upstream: pay, method: POST, path: /payments, fields: {amount: {max: 10}}}
 `), "upstreams:\n", `upstreams:
-  stream: {origin: https://stream.example.com, auth: [{module: bearer, token: "file://shop"}]}
+  stream: {origin: https://stream.example.com, auth: [{module: bearer, token: "file://shop"}], answerTypes: [text/event-stream]}
   pay: {origin: https://pay.example.com, auth: [{module: bearer, token: "file://shop"}], body: {module: json}}
 `, 1)
 }
