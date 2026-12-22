@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"time"
 )
+
+// Kinds are what a suspension can stop.
+var Kinds = []string{"upstream", "principal", "grant"}
 
 // Suspension stops an upstream, a principal or a grant. It is kept apart from the spec, so no apply can lift it.
 type Suspension struct {
@@ -121,9 +125,11 @@ type brake struct {
 	calls   map[*running]bool
 }
 
-// running is a call from its first byte to its last. The decision is there once the call is allowed.
+// running is a call from its first byte to its last. The decision is there once the call is allowed. Until then known
+// has what the call is known by so far.
 type running struct {
 	decision *Decision
+	known    Decision
 	cancel   context.CancelCauseFunc
 	// quiet is closed when the call has nothing more to write to the vendor.
 	quiet chan struct{}
@@ -208,6 +214,13 @@ func (b *brake) enter(ctx context.Context) (context.Context, *running, func()) {
 	}
 }
 
+// note remembers what is known of a call that has no decision yet, so that a stop finds it by name.
+func (b *brake) note(c *running, d *Decision) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.known = Decision{Upstream: d.Upstream, Principal: d.Principal, origin: d.origin, identities: d.identities}
+}
+
 // decide gives a registered call its decision and judges it in one step, so no stop can fall between the two.
 func (b *brake) decide(c *running, d *Decision) *Failure {
 	b.mu.Lock()
@@ -230,10 +243,7 @@ func (b *brake) running(kind, name string) (out []Form) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for c := range b.calls {
-		if c.decision == nil {
-			continue
-		}
-		if f := c.decision.form(kind); f.Name == name && !slices.ContainsFunc(out, func(have Form) bool { return reflect.DeepEqual(have, f) }) {
+		if f := cmp.Or(c.decision, &c.known).form(kind); f.Name == name && !slices.ContainsFunc(out, func(have Form) bool { return reflect.DeepEqual(have, f) }) {
 			out = append(out, f)
 		}
 	}

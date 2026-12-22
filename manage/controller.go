@@ -200,7 +200,7 @@ type suspended struct {
 }
 
 func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
-	if q.Reason == "" || !slices.Contains([]string{"upstream", "principal", "grant"}, q.Kind) || q.Target == "" || q.Expires < 0 {
+	if q.Reason == "" || !slices.Contains(core.Kinds, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
 	c.changes.Lock()

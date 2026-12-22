@@ -134,6 +134,33 @@ func TestStopOfWhatLeftTheSpec(t *testing.T) {
 	}
 }
 
+// A call whose body is still on its way has no grant yet. It can be stopped by name too when that left the spec.
+func TestStopOfAnUploadThatLeftTheSpec(t *testing.T) {
+	w := newWorld(t)
+	pay := w.streamVendors()
+	p := w.controller(options{})
+	p.apply(w.streamSpec(), 0)
+	body, upload := io.Pipe()
+	defer upload.Close()
+	done := make(chan answer, 1)
+	go func() {
+		done <- p.call(ask{method: "POST", host: "pay.example.com", uri: "/payments", reader: body,
+			header: map[string]string{"Content-Type": "application/json", "Expect": "100-continue"}})
+	}()
+	// The client begins the body when Posel asks for it.
+	if _, err := io.WriteString(upload, `{"amount"`); err != nil {
+		t.Fatal(err)
+	}
+	p.apply(w.shopSpec(10, ""), 1)
+	p.ok("operator", "pause", "--upstream", "pay", "--reason", "incident")
+	if _, err := io.WriteString(upload, `:1}`); err != nil {
+		t.Fatal(err)
+	}
+	upload.Close()
+	(<-done).refused(t, "suspended")
+	pay.expect(t, 0)
+}
+
 // Under stops that come and go no caller gets an empty connection: its client would send the call again.
 func TestStopNeverHidesAnAnswer(t *testing.T) {
 	w := newWorld(t)

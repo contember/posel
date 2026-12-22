@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -300,7 +301,10 @@ func TestBootstrapIsStrict(t *testing.T) {
 			t.Fatalf("%s: nothing to change", name)
 		}
 		bad := w.file("bad.yaml", strings.Replace(text, c.from, c.to, 1))
-		out, err := exec.Command(program, "run", "--config", bad).CombinedOutput()
+		// Without the refusal the program would serve and never end.
+		limit, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		out, err := exec.CommandContext(limit, program, "run", "--config", bad).CombinedOutput()
+		cancel()
 		w.saw(string(out))
 		if err == nil || !strings.Contains(string(out), c.want) {
 			t.Errorf("%s: %v %s", name, err, out)

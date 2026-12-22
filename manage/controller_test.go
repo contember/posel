@@ -284,6 +284,9 @@ func TestUnknownStopsKeepTheInstanceDown(t *testing.T) {
 	for name, raw := range map[string]string{
 		"another form": `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","place":"https://shop.example.com","at":"2026-03-01T00:00:00Z"}`,
 		"no forms":     `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","at":"2026-03-01T00:00:00Z"}`,
+		"new field":    `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","forms":[{"name":"shop"}],"except":"ann","at":"2026-03-01T00:00:00Z"}`,
+		"new kind":     `{"id":"x","kind":"trust","target":"shop","reason":"r","by":"olga","forms":[{"name":"shop"}],"at":"2026-03-01T00:00:00Z"}`,
+		"no name":      `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","forms":[{"name":""}],"at":"2026-03-01T00:00:00Z"}`,
 	} {
 		i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
 		if err := i.store.db.Update(func(tx *bbolt.Tx) error { return tx.Bucket(bSuspensions).Put([]byte("x"), []byte(raw)) }); err != nil {

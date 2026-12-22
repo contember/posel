@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -234,7 +235,12 @@ func (s *Store) AuditLog(p Page) ([]AuditRecord, error) { return page[AuditRecor
 // readSuspension refuses a stop it does not understand. A stop that is listed and stops nothing would be worse than an
 // instance that does not start.
 func readSuspension(raw []byte) (x core.Suspension, err error) {
-	if err = core.DecodeJSON(raw, &x); err == nil && len(x.Forms) == 0 {
+	err = core.DecodeJSON(raw, &x)
+	switch {
+	case err != nil:
+	case !slices.Contains(core.Kinds, x.Kind):
+		err = fmt.Errorf("its kind is %q", x.Kind)
+	case len(x.Forms) == 0 || x.Forms[0].Name == "":
 		err = errors.New("it names nothing")
 	}
 	if err != nil {

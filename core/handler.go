@@ -81,10 +81,12 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	d.Upstream = name
 	u := s.upstreams[name]
 	d.origin = u.Origin
+	a.brake.note(call, d)
 	if d.Principal, d.identities, f = s.identify(r.WithContext(ctx)); f != nil {
 		// A stop of our own may have ended the wait for the issuer's keys.
 		return cmp.Or(cutBefore(ctx), f)
 	}
+	a.brake.note(call, d)
 	if f := a.brake.check(d); f != nil {
 		return f
 	}
