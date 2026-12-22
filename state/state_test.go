@@ -31,7 +31,7 @@ func TestFile(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = s.Close() })
 		return s
-	})
+	}, func(*testing.T, Store) {})
 }
 
 // Damage must not open a limit anew or lift a stop. Neither may it be found only by the call that meets it.
@@ -96,6 +96,7 @@ func testTable(t *testing.T) *Dynamo {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	c.Table = "missing"
 	if _, err := OpenDynamo(t.Context(), c); err == nil {
 		t.Error("a missing table did not show")
@@ -103,7 +104,41 @@ func testTable(t *testing.T) *Dynamo {
 	return s
 }
 
-func TestDynamo(t *testing.T) { suite(t, func(t *testing.T) Store { return testTable(t) }) }
+func TestDynamo(t *testing.T) {
+	suite(t, func(t *testing.T) Store { return testTable(t) }, func(t *testing.T, s Store) { silent(t, s.(*Dynamo)) })
+}
+
+// silent makes the instance one that has not written for long.
+func silent(t *testing.T, s *Dynamo) {
+	t.Helper()
+	i := key(pkInstance, s.instance)
+	i["seen"] = whole(time.Now().Add(-silence).Unix())
+	if _, err := s.client.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: s.table, Item: i}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another instance may run the call or know how it ended. While it lives nobody releases the amount, whatever the
+// clock says about the call.
+func TestReleaseAtAnotherInstance(t *testing.T) {
+	a := testTable(t)
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *a.table, Region: "eu-central-1", Endpoint: os.Getenv("POSEL_TEST_DYNAMODB")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100, Until: time.Now().Add(-time.Minute)}
+	if err := a.Reserve(t.Context(), r, 100, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Release(t.Context(), "a", "1", "olga", "x"); !errors.Is(err, ErrRunning) {
+		t.Errorf("its instance lives: %v", err)
+	}
+	silent(t, a)
+	if err := b.Release(t.Context(), "a", "1", "olga", "x"); err != nil {
+		t.Errorf("its instance is gone: %v", err)
+	}
+}
 
 // What is not a number or not a known suspension is an error and never zero or nothing.
 func TestDamagedTable(t *testing.T) {
@@ -151,7 +186,7 @@ func TestDamagedTable(t *testing.T) {
 }
 
 // suite is what every store must hold to, whatever is behind it.
-func suite(t *testing.T, open func(*testing.T) Store) {
+func suite(t *testing.T, open func(*testing.T) Store, die func(*testing.T, Store)) {
 	ctx := t.Context()
 	is := func(t *testing.T, what string, got, want error) {
 		t.Helper()
@@ -212,6 +247,7 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 	t.Run("a person's release frees the amount only", func(t *testing.T) {
 		s := open(t)
 		is(t, "reserve", s.Reserve(ctx, refund("a", "1", 60), 100, 0), nil)
+		die(t, s)
 		is(t, "release", s.Release(ctx, "a", "1", "alice", "seen at the vendor"), nil)
 		is(t, "release again", s.Release(ctx, "a", "1", "alice", "x"), ErrOtherAttempt)
 		is(t, "release of nothing", s.Release(ctx, "z", "1", "alice", "x"), ErrNotFound)
@@ -257,6 +293,7 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		if got := total(t, s, "2026-03-01"); got != 60 {
 			t.Errorf("total %d", got)
 		}
+		die(t, s)
 		is(t, "release of a lost one", s.Release(ctx, "c", "1", "alice", "x"), nil)
 		if got := total(t, s, "2026-03-01"); got != 20 {
 			t.Errorf("total %d", got)

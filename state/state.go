@@ -45,7 +45,7 @@ type Store interface {
 	Limits(ctx context.Context, day string) (*Limits, error)
 	// Release takes a reservation out of its day's total on a person's word about that one attempt. Its operation still
 	// cannot go out again. It returns ErrNotFound or why this attempt has nothing to release: ErrOtherAttempt, ErrDone,
-	// ErrRunning. The store knows a running call by the clock alone, so ask App.Holds first.
+	// ErrRunning. The store knows a call of this process by the clock alone, so ask App.Holds first.
 	Release(ctx context.Context, id, attempt, by, reason string) error
 
 	Audit(ctx context.Context, r AuditRecord) error
@@ -132,6 +132,8 @@ type Limits struct {
 type Reservation struct {
 	core.Reservation
 	Held bool `json:"held"`
+	// Instance is the one that sends the call, where several share the state.
+	Instance string `json:"instance,omitempty"`
 	// Outcome is empty while the call runs, and stays so when its instance died.
 	Outcome    core.Outcome `json:"outcome,omitempty"`
 	ReleasedBy string       `json:"releasedBy,omitempty"`

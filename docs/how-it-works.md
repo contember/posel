@@ -79,6 +79,7 @@ state: {dynamodb: {table: posel, region: eu-central-1}, refresh: 5s}
 - An instance that cannot run a new revision, such as an older binary during an upgrade, goes on with the last one it could and logs an error. One that starts then takes no traffic.
 - Without the table an instance goes on under the last rules and suspensions it knows, however old, and logs an error. Calls with a daily limit are not sent. If one instance alone loses the table, it does not learn of a suspension, so watch for that error.
 - The clocks of the instances must agree. They decide the day of a limit and the end of a suspension.
+- Each instance writes every 5 seconds that it lives. How a call without an `outcome` ended may be known to the instance that sent it, so nobody can release its amount before that instance has been silent for 30 seconds. A silent one may only be cut off from the table: look at it before you release anything.
 
 The table has a string partition key `pk` and a string sort key `sk`. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below.
 

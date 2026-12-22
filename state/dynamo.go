@@ -1,7 +1,9 @@
 package state
 
 import (
+	"cmp"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,15 +34,25 @@ type DynamoDB struct {
 type Dynamo struct {
 	client *dynamodb.Client
 	table  *string
+	// instance names this opening. Its record says when it last wrote.
+	instance string
+	stop     context.CancelFunc
+	stopped  chan struct{}
 }
 
-// OpenDynamo reads once, so a missing table or a missing right shows at the start.
+// An instance writes that it lives every beat. After the silence the others take it for gone.
+const (
+	beat    = 5 * time.Second
+	silence = 30 * time.Second
+)
+
+// OpenDynamo reads and writes once, so a missing table or a missing right shows at the start.
 func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.Region))
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	s := &Dynamo{table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+	s := &Dynamo{instance: cryptorand.Text(), stopped: make(chan struct{}), table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
 		}
@@ -48,7 +60,43 @@ func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
 	if _, err := s.Active(ctx); err != nil {
 		return nil, fmt.Errorf("state in table %s: %w", c.Table, err)
 	}
+	if err := s.live(ctx); err != nil {
+		return nil, fmt.Errorf("state in table %s: %w", c.Table, err)
+	}
+	living, stop := context.WithCancel(context.WithoutCancel(ctx))
+	s.stop = stop
+	go func() {
+		defer close(s.stopped)
+		for {
+			select {
+			case <-living.Done():
+				return
+			case <-time.After(beat):
+			}
+			// A failure is not worth a line of its own: whoever reads the state logs that too.
+			limited, cancel := context.WithTimeout(living, beat)
+			_ = s.live(limited)
+			cancel()
+		}
+	}()
 	return s, nil
+}
+
+func (s *Dynamo) live(ctx context.Context) error {
+	i := key(pkInstance, s.instance)
+	i["seen"] = whole(time.Now().Unix())
+	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
+	return err
+}
+
+// lives says whether the instance has written lately. One that has not may only be cut off from the table.
+func (s *Dynamo) lives(ctx context.Context, instance string) (bool, error) {
+	i, err := s.get(ctx, pkInstance, instance)
+	if err != nil {
+		return false, err
+	}
+	seen, err := wholeOf(i, "seen")
+	return time.Since(time.Unix(seen, 0)) < silence, err
 }
 
 type item = map[string]types.AttributeValue
@@ -62,6 +110,7 @@ const (
 	pkSpec        = "spec"
 	pkAudit       = "audit"
 	pkReservation = "reservation"
+	pkInstance    = "instance"
 	pkDay         = "day/"
 	skTotal       = "total/"
 	skTaken       = "taken/"
@@ -457,7 +506,7 @@ func (s *Dynamo) Reserve(ctx context.Context, r core.Reservation, limit, suspens
 	if r.Amount <= 0 || r.Amount > limit {
 		return core.ErrOverLimit
 	}
-	i, err := held(&Reservation{Reservation: r, Held: true})
+	i, err := held(&Reservation{Reservation: r, Held: true, Instance: s.instance})
 	if err != nil {
 		return err
 	}
@@ -544,6 +593,11 @@ func (s *Dynamo) Release(ctx context.Context, id, attempt, by, reason string) er
 		if err := r.releasable(attempt, time.Now()); err != nil {
 			return err
 		}
+		if r.Outcome == "" {
+			if lives, err := s.lives(ctx, r.Instance); err != nil || lives {
+				return cmp.Or(err, ErrRunning)
+			}
+		}
 		r.ReleasedBy, r.Reason = by, reason
 		steps, err := s.free(r)
 		if err != nil {
@@ -584,6 +638,10 @@ func (s *Dynamo) Limits(ctx context.Context, day string) (*Limits, error) {
 	return out, nil
 }
 
-func (s *Dynamo) Close() error { return nil }
+func (s *Dynamo) Close() error {
+	s.stop()
+	<-s.stopped
+	return nil
+}
 
 var _ Store = (*Dynamo)(nil)
