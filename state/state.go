@@ -44,7 +44,7 @@ type Store interface {
 	Limits(ctx context.Context, day string) (*Limits, error)
 	// Release takes a reservation out of its day's total on a person's word about that one attempt. Its operation still
 	// cannot go out again. It returns ErrNotFound or why this attempt has nothing to release: ErrOtherAttempt, ErrDone,
-	// ErrRunning.
+	// ErrRunning. The store knows a running call by the clock alone, so ask App.Holds first.
 	Release(ctx context.Context, id, attempt, by, reason string) error
 
 	Audit(ctx context.Context, r AuditRecord) error
@@ -63,7 +63,7 @@ var (
 
 	ErrOtherAttempt = errors.New("this attempt no longer holds the reservation")
 	ErrDone         = errors.New("the vendor confirmed that it carried the operation out")
-	ErrRunning      = errors.New("the call may still be running")
+	ErrRunning      = errors.New("the call may still be running, or how it ended is not written down yet")
 )
 
 // Revision is one applied spec. A rollback is a new one with the old content.

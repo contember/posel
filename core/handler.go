@@ -87,6 +87,9 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 		return cmp.Or(cutBefore(ctx), f)
 	}
 	a.brake.note(call, d)
+	if f := a.brake.check(d); f != nil && !s.limited(d) {
+		return f
+	}
 	if f := s.judge(ctx, w, r, u, d); f != nil {
 		return f
 	}

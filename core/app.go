@@ -40,6 +40,7 @@ type App struct {
 	exchange *http.Transport
 	brake    *brake
 	ledger   Ledger
+	settler  *settler
 
 	mu     sync.RWMutex
 	active *Snapshot
@@ -53,7 +54,7 @@ const (
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger}
+	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}
@@ -93,6 +94,7 @@ func (a *App) LibraryLog() *log.Logger { return log.New(withheld{a.log}, "", 0) 
 // Close releases everything. No call may be running.
 func (a *App) Close() {
 	a.Publish(nil, 0)
+	a.settler.close()
 	a.context.close()
 }
 

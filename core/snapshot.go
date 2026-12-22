@@ -201,6 +201,13 @@ func (s *Snapshot) candidates(q *Request) ([]string, Verdict) {
 	return out, miss
 }
 
+// limited says whether the call may be one with a daily limit. Then its body tells whether it was sent before, and a
+// stop must not answer without knowing that.
+func (s *Snapshot) limited(d *Decision) bool {
+	names, _ := s.candidates(&Request{Principal: d.Principal, Upstream: d.Upstream, Method: d.Method, Target: d.Target, HasBody: true})
+	return slices.ContainsFunc(names, func(name string) bool { return s.Spec.Grants[name].Daily != nil })
+}
+
 func (g *Grant) judgesBody() bool { return g.Operation != "" || g.Fields != nil }
 
 // judgeBody picks the grant among the candidates once the body is read.

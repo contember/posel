@@ -89,18 +89,20 @@ The amount is reserved after the request is signed and before it is sent. One tr
 | the outcome is unknown: a timeout, a cut, an answer that cannot be verified, a crash of Posel | stays | `maybe-sent`, `already-sent` |
 | an operator released it | returned | `maybe-sent`, `already-sent` |
 
-A repeated operation is not sent again, whatever its amount. It is not reported as `refused`, not even while a suspension stops it, because an earlier attempt may have reached the vendor. Look the payment up instead. Only a repeated call that no grant with this limit allows any more is `refused`, as Posel no longer knows what identifies it.
+A repeated operation is not sent again, whatever its amount. It is not reported as `refused`, not even while a suspension stops it, because an earlier attempt may have reached the vendor. For that Posel reads the body also when the call is suspended; without a daily limit a suspended call is refused at once. Look the payment up instead. Only a repeated call that no grant with this limit allows any more is `refused`, as Posel no longer knows what identifies it.
 
 The total belongs to the vendor's operation, not to the names in the spec. Renaming a grant or an upstream, a new revision and a restart do not start it anew. Changing `amount`, `once`, `by`, `timeZone`, the path or the origin may, and the plan says so for the fields of `daily`.
 
-`posel limits <day>` shows each reservation with its attempt and its `outcome`: `done`, `not-done` or `unknown`. It has none while the call runs. An operator who has seen at the vendor that an unknown one did not happen takes its amount out of the total. The audit keeps who did it and why:
+`posel limits <day>` shows each reservation with its attempt and its `outcome`: `done`, `not-done` or `unknown`. It has none while the call runs, while the state could not be written, and for good when Posel died in the middle of the call. An operator who has seen at the vendor that an unknown one did not happen takes its amount out of the total. The audit keeps who did it and why:
 
 ```bash
 posel limits 2026-03-01
 posel release <id> <attempt> --reason "not in the vendor's portal"
 ```
 
-A release is refused when the vendor confirmed the operation, when its call may still be running, and when the attempt is not the one that holds the amount now.
+A release is refused when the vendor confirmed the operation, when its call may still be running, and when the attempt is not the one that holds the amount now. Posel refuses it for as long as it runs the call itself. A call of a process that has died can be released once its time limits have passed. Nobody knows how that one ended, and the vendor may show it late, so release it only on the vendor's clear word that it did not happen.
+
+When the state cannot take how a call ended, Posel keeps the outcome and writes it again until that succeeds, at the latest at its own end. `posel status` counts those as `unwrittenOutcomes`. Until then the amount stays, a release is refused and the operation ends as `already-sent`, also one that was never sent. If the process dies before that, the operation stays blocked: after a look at the vendor, release the amount and give the operation a new identity.
 
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 

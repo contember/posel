@@ -149,30 +149,27 @@ func (a *App) reserve(ctx context.Context, d *Decision, timeout time.Duration) (
 		return nil, f
 	}
 	d.attempt = r.Attempt
-	settle = func(o Outcome) {
-		// The caller may be gone; the total must still be put right.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledgerTimeout)
-		defer cancel()
-		if err := a.ledger.Settle(ctx, r.ID, r.Attempt, o); err != nil {
-			a.log.Error("the end of a call was not written down; its amount stays in the day's total", "reservation", r.ID, "call", d.CallID, "outcome", o, "error", err)
-		}
-	}
+	settle = func(o Outcome) { a.settler.end(r, o) }
+	a.settler.begin(r.Attempt)
 	reserving, cancel := context.WithTimeout(ctx, ledgerTimeout)
 	defer cancel()
-	switch err := a.ledger.Reserve(reserving, r, d.limited.Daily.Max, d.suspensions); {
+	err := a.ledger.Reserve(reserving, r, d.limited.Daily.Max, d.suspensions)
+	switch {
 	case err == nil:
 		return settle, nil
 	case errors.Is(err, ErrHeld):
-		return nil, alreadySent
+		f = alreadySent
 	case errors.Is(err, ErrOverLimit):
-		return nil, Refuse("daily-limit")
+		f = Refuse("daily-limit")
 	case errors.Is(err, ErrSuspensionsChanged):
-		return nil, RefuseStatus("suspensions-changed", 503)
+		f = RefuseStatus("suspensions-changed", 503)
 	default:
 		a.log.Error("the state store failed; the call was not sent", "call", d.CallID, "error", err)
 		settle(NotDone)
 		return nil, stateUnavailable
 	}
+	a.settler.drop(r.Attempt)
+	return nil, f
 }
 
 var (

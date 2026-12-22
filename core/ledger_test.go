@@ -76,10 +76,14 @@ func TestReservation(t *testing.T) {
 type scripted struct {
 	reserve, look error
 	earlier       bool
+	taken         []Reservation
 	settled       []Outcome
 }
 
-func (s *scripted) Reserve(context.Context, Reservation, int64, int64) error { return s.reserve }
+func (s *scripted) Reserve(_ context.Context, r Reservation, _, _ int64) error {
+	s.taken = append(s.taken, r)
+	return s.reserve
+}
 func (s *scripted) Settle(_ context.Context, _, _ string, o Outcome) error {
 	s.settled = append(s.settled, o)
 	return nil
@@ -130,6 +134,15 @@ grants:
 		a.ServeHTTP(w, r)
 		if got := w.Header().Get(HeaderResult) + " " + w.Header().Get(HeaderReason); got != c.want || !slices.Equal(c.store.settled, c.settled) {
 			t.Errorf("%s: %s, settled %v; want %s, %v", name, got, c.store.settled, c.want, c.settled)
+		}
+		for _, r := range c.store.taken {
+			// The default answerTimeout and the time to write down how the call ended.
+			if r.Until.Sub(r.At) < 30*time.Second+ledgerTimeout {
+				t.Errorf("%s: a person could release it after %s", name, r.Until.Sub(r.At))
+			}
+			if a.Holds(r.Attempt) {
+				t.Errorf("%s: the attempt has ended and is still held", name)
+			}
 		}
 	}
 }

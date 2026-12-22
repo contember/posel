@@ -100,7 +100,10 @@ func (c *Controller) reject(ctx context.Context, r state.AuditRecord, status int
 
 // release believes a person about one attempt. What they looked up before says nothing about a later one.
 func (c *Controller) release(ctx context.Context, id, attempt, by, reason string) error {
-	err := c.store.Release(ctx, id, attempt, by, reason)
+	err := state.ErrRunning
+	if !c.app.Holds(attempt) {
+		err = c.store.Release(ctx, id, attempt, by, reason)
+	}
 	refused := func(result string, status int, text string) error {
 		return c.reject(ctx, state.AuditRecord{Actor: by, Action: "release", Target: state.ReleaseTarget(id, attempt), Result: result, Reason: reason}, status, text)
 	}
@@ -299,6 +302,8 @@ type status struct {
 	Binary  string              `json:"binary"`
 	Modules []string            `json:"modules"`
 	Secrets []core.SecretStatus `json:"secrets"`
+	// Unwritten is how many calls with a daily limit have ended without the state knowing it yet.
+	Unwritten int `json:"unwrittenOutcomes"`
 }
 
 func (c *Controller) status(ctx context.Context) (*status, error) {
@@ -311,5 +316,5 @@ func (c *Controller) status(ctx context.Context) (*status, error) {
 		desired = r.ID
 	}
 	active, _ := c.app.Active()
-	return &status{Desired: desired, Active: active, Binary: core.Binary(), Modules: core.Modules(), Secrets: c.app.Secrets.Status()}, nil
+	return &status{Desired: desired, Active: active, Binary: core.Binary(), Modules: core.Modules(), Secrets: c.app.Secrets.Status(), Unwritten: c.app.Unwritten()}, nil
 }
