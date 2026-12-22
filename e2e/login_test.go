@@ -219,6 +219,8 @@ func TestLoginFails(t *testing.T) {
 		t.Errorf("%d operations were sent without a token", operations)
 	}
 	d.change(func() { d.login = nil })
+	d.rotate() // the last case may have been a refusal
+	p.ok("operator", "refresh", "orders")
 	p.get(orderHost, "/orders/1").want(t, 200, "answered", "")
 }
 
