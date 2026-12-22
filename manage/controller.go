@@ -59,22 +59,38 @@ func (c *Controller) Restore() error {
 	if err != nil || active == 0 {
 		return err
 	}
+	var next *core.Snapshot
 	spec, err := c.store.SpecOf(active)
 	if err == nil {
-		err = c.app.Activate(spec, active)
+		next, err = c.app.Prepare(spec)
 	}
-	if err != nil {
+	if err == nil {
+		c.app.Publish(next, active)
+	} else {
 		c.log.Error("the stored revision does not run here; no traffic is accepted", "revision", active, "error", err)
 	}
 	return nil
 }
 
+// publish brings the stored suspensions into force and waits for the calls they cut.
 func (c *Controller) publish() error {
 	list, err := c.store.Suspensions()
-	if err == nil {
-		c.app.SetSuspensions(list)
+	if err != nil {
+		return err
 	}
-	return err
+	if left := c.app.SetSuspensions(list); left > 0 {
+		c.log.Error("some calls may still reach their vendor after a stop", "calls", left)
+	}
+	return nil
+}
+
+// reject records why a change was not made and returns the answer for its author. The change has not happened, so a
+// failing audit is reported and does not replace the answer.
+func (c *Controller) reject(r AuditRecord, status int, text string) error {
+	if err := c.store.Audit(r); err != nil {
+		c.log.Error("a refusal is not in the audit", "actor", r.Actor, "action", r.Action, "result", r.Result, "error", err)
+	}
+	return &problem{status, text}
 }
 
 // problem is an error of the API.
@@ -91,32 +107,80 @@ type applied struct {
 	Changes   []string `json:"changes"`
 }
 
-func (c *Controller) apply(spec *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
+// changesTo describes the way from the stored spec to the next one. A stored spec this binary cannot read must not
+// keep its replacement out.
+func (c *Controller) changesTo(next *core.Spec) (revision int, unchanged bool, lines []string, err error) {
+	revision, current, err := c.store.Current()
+	if errors.Is(err, errUnreadable) {
+		return revision, false, []string{fmt.Sprintf("! revision %d cannot be read here, so there is no comparison", revision)}, nil
+	}
+	if err != nil {
+		return 0, false, nil, err
+	}
+	running, _ := c.app.Active()
+	if unchanged = revision > 0 && current.Hash() == next.Hash(); unchanged && running != revision {
+		return revision, true, []string{fmt.Sprintf("! revision %d is stored and does not run", revision)}, nil
+	}
+	return revision, unchanged, Diff(current, next), nil
+}
+
+func (c *Controller) apply(document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
 	c.changes.Lock()
 	defer c.changes.Unlock()
-	active, current, err := c.store.Current()
+	record := AuditRecord{Actor: by, Action: actionOf(rollbackOf), Revision: expected}
+	reject := func(result string, status int, text string) error {
+		record.Result = result
+		return c.reject(record, status, text)
+	}
+	// What runs is what a restart would read.
+	spec, err := core.ReadStored(document.Canonical())
+	if err != nil {
+		return nil, reject("invalid", http.StatusUnprocessableEntity, err.Error())
+	}
+	active, unchanged, changes, err := c.changesTo(spec)
 	if err != nil {
 		return nil, err
 	}
 	if active != expected {
-		err := c.store.Audit(AuditRecord{Actor: by, Action: "apply", Revision: expected, Result: "conflict"})
-		return nil, errors.Join(err, &problem{http.StatusConflict, fmt.Sprintf("revision %d is active, not %d", active, expected)})
+		return nil, reject("conflict", http.StatusConflict, fmt.Sprintf("revision %d is active, not %d", active, expected))
 	}
-	if active > 0 && current.Hash() == spec.Hash() {
+	if running, _ := c.app.Active(); unchanged && running == active {
 		return &applied{Revision: active, Unchanged: true, Changes: []string{}}, nil
 	}
-	if err := c.app.Check(spec); err != nil {
-		audited := c.store.Audit(AuditRecord{Actor: by, Action: "apply", Result: "invalid"})
-		return nil, errors.Join(audited, &problem{http.StatusUnprocessableEntity, err.Error()})
-	}
-	r, err := c.store.Put(spec, expected, by, rollbackOf)
+	next, err := c.app.Prepare(spec)
 	if err != nil {
+		return nil, reject("invalid", http.StatusUnprocessableEntity, err.Error())
+	}
+	if unchanged {
+		// The same revision, which did not run until now.
+		record.Result = "activated"
+		if err := c.store.Audit(record); err != nil {
+			next.Close()
+			return nil, err
+		}
+		c.app.Publish(next, active)
+		return &applied{Revision: active, Unchanged: true, Changes: append(changes, fmt.Sprintf("  revision %d runs now", active))}, nil
+	}
+	suspensions, err := c.store.Suspensions()
+	if err != nil {
+		next.Close()
 		return nil, err
 	}
-	if err := c.app.Activate(spec, r.ID); err != nil {
-		return nil, &problem{http.StatusInternalServerError, "stored, but not active: " + err.Error()}
+	for i := range suspensions {
+		suspensions[i].Follow(spec)
 	}
-	return &applied{Revision: r.ID, Changes: Diff(current, spec)}, nil
+	r, err := c.store.Put(spec, suspensions, expected, by, rollbackOf)
+	if err != nil {
+		next.Close()
+		return nil, err
+	}
+	// The stops know the new names before the first call can use them.
+	if err := c.publish(); err != nil {
+		next.Close()
+		return nil, err
+	}
+	c.app.Publish(next, r.ID)
+	return &applied{Revision: r.ID, Changes: changes}, nil
 }
 
 type suspendRequest struct {
@@ -126,13 +190,18 @@ type suspendRequest struct {
 	Expires core.Duration `json:"for,omitempty"`
 }
 
-func (c *Controller) suspend(q suspendRequest, by string) (*core.Suspension, error) {
+type suspended struct {
+	core.Suspension
+	Warning string `json:"warning,omitempty"`
+}
+
+func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
 	if q.Reason == "" || !slices.Contains([]string{"upstream", "principal", "grant"}, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
 	c.changes.Lock()
 	defer c.changes.Unlock()
-	x := core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}
+	x := &suspended{Suspension: core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}}
 	if q.Expires > 0 {
 		t := x.At.Add(time.Duration(q.Expires))
 		x.Expires = &t
@@ -140,13 +209,17 @@ func (c *Controller) suspend(q suspendRequest, by string) (*core.Suspension, err
 	if _, spec, err := c.store.Current(); err != nil {
 		// A stop must work even when the stored spec cannot be read.
 		c.log.Error("suspending without the spec", "error", err)
-	} else {
-		x.Describe(spec)
+		x.Follow(&core.Spec{})
+		x.Warning = "the stored spec cannot be read, so this stops the name alone: a repaired spec with another name escapes it"
+	} else if !x.Follow(spec) {
+		// In an incident a mistyped name must not look like a stop.
+		return nil, c.reject(AuditRecord{Actor: by, Action: "suspend", Target: q.Kind + "/" + q.Target, Result: "unknown", Reason: q.Reason},
+			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", q.Kind, q.Target))
 	}
-	if err := c.store.Suspend(x); err != nil {
+	if err := c.store.Suspend(x.Suspension); err != nil {
 		return nil, err
 	}
-	return &x, c.publish()
+	return x, c.publish()
 }
 
 func (c *Controller) resume(id, by string) error {

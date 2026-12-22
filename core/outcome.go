@@ -64,7 +64,6 @@ func AsFailure(err error) *Failure {
 
 func writeFailure(w http.ResponseWriter, f *Failure) {
 	h := w.Header()
-	clear(h)
 	h.Set(HeaderResult, string(f.Result))
 	h.Set(HeaderReason, f.Reason)
 	h.Set("Content-Type", "application/json")

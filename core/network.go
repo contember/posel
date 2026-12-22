@@ -121,7 +121,8 @@ func (n *Network) dial(ctx context.Context, network, address string) (net.Conn, 
 }
 
 // newTransport has no proxy, no compression, HTTP/1.1 only and, with reuse off, a new connection for every request.
-func (n *Network) newTransport(reuse bool, answerTimeout time.Duration) *http.Transport {
+// It has no limit of its own for the answer.
+func (n *Network) newTransport(reuse bool) *http.Transport {
 	return &http.Transport{
 		DialContext:            n.dial,
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: n.roots},
@@ -130,7 +131,6 @@ func (n *Network) newTransport(reuse bool, answerTimeout time.Duration) *http.Tr
 		DisableKeepAlives:      !reuse,
 		MaxIdleConnsPerHost:    16,
 		IdleConnTimeout:        30 * time.Second,
-		ResponseHeaderTimeout:  answerTimeout,
 		MaxResponseHeaderBytes: 64 << 10,
 	}
 }

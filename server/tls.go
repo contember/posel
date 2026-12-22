@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,9 +21,9 @@ type certificate struct {
 	ca  *core.Secret
 	log *slog.Logger
 
-	mu      sync.Mutex
-	version int
-	config  *tls.Config
+	mu     sync.Mutex
+	tried  []string // the last material seen, good or bad
+	config *tls.Config
 }
 
 const materialTimeout = 10 * time.Second
@@ -61,10 +62,11 @@ func (c *certificate) close() {
 func (c *certificate) load(ctx context.Context) (*tls.Config, error) {
 	ctx, cancel := context.WithTimeout(ctx, materialTimeout)
 	defer cancel()
-	values, version, err := core.GetTogether(ctx, c.pair...)
+	// Read under the lock: of two handshakes at once, the one with the older pair must not come last.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err == nil && version != c.version {
+	values, _, err := core.GetTogether(ctx, c.pair...)
+	if err == nil && !slices.Equal(values, c.tried) {
 		var pair tls.Certificate
 		if pair, err = tls.X509KeyPair([]byte(values[0]), []byte(values[1])); err == nil {
 			c.config = &tls.Config{
@@ -80,7 +82,7 @@ func (c *certificate) load(ctx context.Context) (*tls.Config, error) {
 			err = errors.New("the certificate and the key are not a pair")
 			c.log.Error("the new server certificate is not usable; the last one stays", "error", err)
 		}
-		c.version = version
+		c.tried = values
 	}
 	if c.config == nil {
 		return nil, fmt.Errorf("no server certificate: %w", err)

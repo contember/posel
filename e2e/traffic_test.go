@@ -81,11 +81,16 @@ func TestNeverTwice(t *testing.T) {
 				a.reader = io.MultiReader(strings.NewReader(`{"a":1}`)) // a type whose length Go cannot tell
 			}
 			cut.Store(false)
-			p.get(apiHost, "/v1/1").want(t, 200, "answered", "")
-			p.get(apiHost, "/v1/1").want(t, 200, "answered", "")
+			// Two calls of the same kind first, as each kind may have connections of its own.
+			for range 2 {
+				p.call(a).want(t, 200, "answered", "")
+				if a.reader != nil {
+					a.reader = io.MultiReader(strings.NewReader(`{"a":1}`))
+				}
+			}
 			before := v.requests()
-			if n := len(before); before[n-1].Connection != before[n-2].Connection {
-				t.Fatal("reads do not share a connection, so this test proves nothing")
+			if n := len(before); (before[n-1].Connection == before[n-2].Connection) != (a.method == "GET") {
+				t.Fatalf("%s: a read must meet a used connection here and a write must not", name)
 			}
 			cut.Store(true)
 			got := p.call(a)

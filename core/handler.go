@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -12,10 +13,7 @@ import (
 	"time"
 )
 
-const (
-	defaultMaxBody = 64 << 10
-	bodyTimeout    = 30 * time.Second
-)
+const defaultMaxBody = 64 << 10
 
 var callID = regexp.MustCompile(`^[0-9a-fA-F-]{16,64}$`)
 
@@ -26,7 +24,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !callID.MatchString(d.CallID) {
 		d.CallID = rand.Text()
 	}
-	rec := &recorder{ResponseWriter: w, call: d.CallID}
+	rec := &recorder{ResponseWriter: w, call: d.CallID, connection: http.NewResponseController(w), patience: a.callerTimeout, received: r.Body == http.NoBody}
 	var failure *Failure
 	defer func() {
 		cut := recover()
@@ -37,20 +35,29 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err := a.serve(rec, r, d); err != nil {
 		failure = AsFailure(err)
+		clear(rec.Header())
+		if !rec.received {
+			// Otherwise the server would wait for the rest of the request before it answers.
+			rec.Header().Set("Connection", "close")
+		}
+		rec.extend()
 		writeFailure(rec, failure)
 	}
 }
 
 // serve returns an error only before the answer has begun.
-func (a *App) serve(w http.ResponseWriter, r *http.Request, d *Decision) error {
+func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	s, f := a.acquire()
 	if f != nil {
 		return f
 	}
 	defer s.inUse.Done()
 	d.Revision = s.Revision
+	ctx, call, done := a.brake.enter(r.Context())
+	defer done()
 
-	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
+	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" || !r.ProtoAtLeast(1, 1) {
+		// An HTTP/1.0 caller could not tell a broken answer from a whole one.
 		return Refuse("protocol-refused")
 	}
 	// A header named in Connection is meant for us alone, so passing it on would be wrong and dropping it a surprise.
@@ -73,77 +80,86 @@ func (a *App) serve(w http.ResponseWriter, r *http.Request, d *Decision) error {
 	d.Upstream = name
 	u := s.upstreams[name]
 	d.origin = u.Origin
-	if d.Principal, d.identities, f = s.identify(r); f != nil {
+	if d.Principal, d.identities, f = s.identify(r.WithContext(ctx)); f != nil {
 		return f
-	}
-
-	// Lifted once the body is here: later it would end a long answer.
-	connection := http.NewResponseController(w)
-	_ = connection.SetReadDeadline(time.Now().Add(bodyTimeout))
-	hasBody, body, err := peek(r)
-	if err != nil {
-		return RefuseStatus("body-unreadable", http.StatusBadRequest)
-	}
-	names, miss := s.candidates(&Request{Principal: d.Principal, Upstream: name, Method: r.Method, Target: target, HasBody: hasBody})
-	if len(names) == 0 {
-		return Refuse(miss.Reason)
 	}
 	if f := a.brake.check(d); f != nil {
 		return f
 	}
-	d.Grant = names[0]
-	if hasBody {
-		if d.Grant, f = s.readBody(u, names, r.Header, body, d); f != nil {
-			return f
-		}
-	}
-	_ = connection.SetReadDeadline(time.Time{})
-	d.pattern = s.Spec.Grants[d.Grant].Path
-	ctx, done := a.brake.track(r.Context(), d)
-	defer done()
-	// Judged again with the grant known: a suspension may name the grant.
-	if f := a.brake.check(d); f != nil {
+	if f := s.judge(ctx, w, r, u, d); f != nil {
 		return f
 	}
-	res, err := u.transport.send(ctx, d, r.Header)
+	// Judged again with the grant known: a suspension may name the grant, or have come while the body was read.
+	if f := a.brake.decide(call, d); f != nil {
+		return f
+	}
+	res, err := u.transport.send(ctx, call.cancel, d, r.Header)
+	call.hush()
 	if err != nil {
 		return err
 	}
-	deliver(w, res)
+	if err := deliver(ctx, w, res); err != nil {
+		d.broken = "answer-broken"
+		if ctx.Err() != nil {
+			d.broken = CutReason(ctx)
+		}
+		// The answer has begun and must not look complete, so the caller's connection breaks too.
+		panic(http.ErrAbortHandler)
+	}
 	return nil
 }
 
-func (s *Snapshot) readBody(u *builtUpstream, names []string, header http.Header, body io.Reader, d *Decision) (string, *Failure) {
-	if len(header.Values("Content-Encoding")) > 0 || len(header.Values("Content-Type")) != 1 {
-		return "", RefuseStatus("body-unreadable", http.StatusBadRequest)
+// judge reads the rest of the request and finds the grant for it.
+func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *builtUpstream, d *Decision) *Failure {
+	// The server limits how long a request may take. The end of the call must reach a caller that is still sending too.
+	release := onEnd(ctx, func() { _ = w.connection.SetReadDeadline(time.Unix(1, 0)) })
+	defer release()
+	unreadable := func() *Failure {
+		// The server ends the context too when reading fails, so only a stop of our own counts here.
+		var f *Failure
+		if errors.As(context.Cause(ctx), &f) {
+			return FailBeforeSend(f.Reason)
+		}
+		return RefuseStatus("body-unreadable", http.StatusBadRequest)
 	}
-	limit := u.MaxBody
-	if limit == 0 {
-		limit = defaultMaxBody
-	}
-	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	hasBody, body, err := peek(r)
 	if err != nil {
-		return "", RefuseStatus("body-unreadable", http.StatusBadRequest)
+		return unreadable()
 	}
-	if int64(len(raw)) > limit {
-		return "", RefuseStatus("body-too-large", http.StatusRequestEntityTooLarge)
+	names, miss := s.candidates(&Request{Principal: d.Principal, Upstream: d.Upstream, Method: r.Method, Target: d.Target, HasBody: hasBody})
+	if len(names) == 0 {
+		return Refuse(miss.Reason)
 	}
-	doc, err := u.format.Read(header.Get("Content-Type"), raw)
-	if err != nil {
-		return "", RefuseStatus("body-unreadable", http.StatusBadRequest)
-	}
-	// Some servers merge the query with the body and let one win.
-	for _, p := range d.Target.Query {
-		if doc.has(p.Name) {
-			return "", Refuse("query-refused")
+	d.Grant = names[0]
+	if hasBody {
+		if len(r.Header.Values("Content-Encoding")) > 0 || len(r.Header.Values("Content-Type")) != 1 {
+			return RefuseStatus("body-unreadable", http.StatusBadRequest)
+		}
+		raw, err := io.ReadAll(io.LimitReader(body, u.maxBody()+1))
+		if err != nil {
+			return unreadable()
+		}
+		w.received = int64(len(raw)) <= u.maxBody()
+		v, doc := s.judgeBody(names, u, r.Header.Get("Content-Type"), raw, d.Target)
+		switch v.Reason {
+		case "":
+			d.Grant, d.Document, d.Body = v.Grant, doc, raw
+		case "body-unreadable":
+			return RefuseStatus(v.Reason, http.StatusBadRequest)
+		case "body-too-large":
+			return RefuseStatus(v.Reason, http.StatusRequestEntityTooLarge)
+		default:
+			return Refuse(v.Reason)
 		}
 	}
-	v := s.judgeBody(names, doc)
-	if !v.Allowed() {
-		return "", Refuse(v.Reason)
+	d.pattern = s.Spec.Grants[d.Grant].Path
+	release()
+	if ctx.Err() != nil {
+		w.received = false // the connection has met the deadline and is of no more use
+		return FailBeforeSend(CutReason(ctx))
 	}
-	d.Document, d.Body = doc, raw
-	return v.Grant, nil
+	w.received = true
+	return nil
 }
 
 // peek finds out whether there is a body, also when no length was announced.
@@ -161,11 +177,16 @@ func peek(r *http.Request) (bool, io.Reader, error) {
 	return true, io.MultiReader(bytes.NewReader(first), r.Body), nil
 }
 
-// recorder adds the call's ID to the answer and remembers the status for the log.
+// recorder adds the call's ID to the answer, remembers the status for the log and bounds how long the caller may take
+// to accept a part of the answer.
 type recorder struct {
 	http.ResponseWriter
-	call   string
-	status int
+	call       string
+	status     int
+	connection *http.ResponseController
+	patience   time.Duration
+	// received says that the whole request is here.
+	received bool
 }
 
 func (r *recorder) WriteHeader(status int) {
@@ -174,11 +195,11 @@ func (r *recorder) WriteHeader(status int) {
 	r.ResponseWriter.WriteHeader(status)
 }
 
-func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+func (r *recorder) extend() { _ = r.connection.SetWriteDeadline(time.Now().Add(r.patience)) }
 
 // logCall writes one line per call. It names our own IDs only: no path, query, header or body.
 func (a *App) logCall(d *Decision, rec *recorder, f *Failure, took time.Duration, cut bool) {
-	result, reason := Answered, ""
+	result, reason := Answered, d.broken
 	if f != nil {
 		result, reason = f.Result, f.Reason
 	}

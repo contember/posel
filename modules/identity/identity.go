@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -31,17 +32,30 @@ type Token struct {
 	MaxLifetime core.Duration `json:"maxLifetime,omitempty"`
 
 	app *core.App
+	log *slog.Logger
 
-	mu        sync.Mutex
-	set       *jose.JSONWebKeySet
-	fetched   time.Time
-	attempted time.Time
+	mu       sync.Mutex
+	keys     map[string]jose.JSONWebKey
+	fetched  time.Time
+	fetching *fetch
+	last     *fetch
+}
+
+// fetch is one attempt to get the issuer's keys, shared by all who wait for it.
+type fetch struct {
+	done chan struct{}
+	at   time.Time
+	err  error
 }
 
 const (
 	keysMaxAge = time.Hour
-	// An unknown key ID asks for new keys, but not more often than this.
+	// Older keys are still used while new ones are on the way.
+	keysFresh = keysMaxAge / 2
+	// An unknown key ID asks for new keys, but not more often than this. After a failure the next try comes sooner.
 	keysMinAge = 10 * time.Second
+	keysRetry  = time.Second
+	keysLimit  = 5 * time.Second
 	leeway     = 30 * time.Second
 )
 
@@ -52,7 +66,7 @@ func (t *Token) Provision(ctx *core.Context) error {
 	if t.MaxLifetime == 0 {
 		t.MaxLifetime = core.Duration(10 * time.Minute)
 	}
-	t.app = ctx.App
+	t.app, t.log = ctx.App, ctx.Log
 	if strings.Contains(t.Keys, "://") {
 		u, err := core.ParseEndpoint(t.Keys)
 		if err != nil {
@@ -77,11 +91,11 @@ func (t *Token) Identify(r *http.Request) (string, error) {
 		return "", errors.New("not a signed token")
 	}
 	var claims jwt.Claims
-	// Only to leave another issuer's token to its own trust; nothing else is read before the signature is checked.
+	// Only to leave a token of another issuer or for another audience to its own trust; both are checked again below.
 	if err := parsed.UnsafeClaimsWithoutVerification(&claims); err != nil || claims.Issuer == "" {
 		return "", errors.New("no issuer")
 	}
-	if claims.Issuer != t.Issuer {
+	if claims.Issuer != t.Issuer || !claims.Audience.Contains(t.Audience) {
 		return "", nil
 	}
 	key, err := t.key(r.Context(), parsed.Headers[0].KeyID)
@@ -89,7 +103,7 @@ func (t *Token) Identify(r *http.Request) (string, error) {
 		return "", err
 	}
 	claims = jwt.Claims{}
-	if err := parsed.Claims(key, &claims); err != nil {
+	if err := parsed.Claims(&key, &claims); err != nil {
 		return "", errors.New("bad signature")
 	}
 	if claims.IssuedAt == nil || claims.Expiry == nil || claims.Subject == "" {
@@ -102,40 +116,75 @@ func (t *Token) Identify(r *http.Request) (string, error) {
 	return claims.Subject, err
 }
 
-func (t *Token) key(ctx context.Context, id string) (*jose.JSONWebKey, error) {
+// key never waits for a fetch when it knows the key, so nobody's token can hold up another caller.
+func (t *Token) key(ctx context.Context, id string) (jose.JSONWebKey, error) {
+	t.mu.Lock()
+	age := time.Since(t.fetched)
+	key, known := t.keys[id]
+	known = known && age < keysMaxAge
+	var pending *fetch
+	if !known || age > keysFresh {
+		pending = t.fetch()
+	}
+	t.mu.Unlock()
+	if known {
+		return key, nil
+	}
+	select {
+	case <-pending.done:
+	case <-ctx.Done():
+		return key, core.ErrIdentityUnavailable
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	find := func() *jose.JSONWebKey {
-		if t.set != nil && id != "" {
-			if keys := t.set.Key(id); len(keys) == 1 && keys[0].IsPublic() {
-				return &keys[0]
-			}
-		}
-		return nil
-	}
-	if key := find(); key != nil && time.Since(t.fetched) < keysMaxAge {
+	if key, known = t.keys[id]; known && time.Since(t.fetched) < keysMaxAge {
 		return key, nil
 	}
-	if time.Since(t.attempted) > keysMinAge {
-		t.attempted = time.Now()
-		set, err := t.load(ctx)
-		if err != nil {
-			return nil, err
-		}
-		t.set, t.fetched = set, t.attempted
+	if pending.err != nil {
+		return key, core.ErrIdentityUnavailable
 	}
-	if key := find(); key != nil && time.Since(t.fetched) < keysMaxAge {
-		return key, nil
-	}
-	return nil, errors.New("unknown key")
+	return key, errors.New("unknown key")
 }
 
-func (t *Token) load(ctx context.Context) (*jose.JSONWebKeySet, error) {
-	var raw []byte
-	var err error
-	if strings.Contains(t.Keys, "://") {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+// fetch joins the running attempt, takes the result of a recent one or starts a new one. The attempt belongs to no
+// request: a caller who goes away must not cancel it for the others.
+func (t *Token) fetch() *fetch {
+	if t.fetching != nil {
+		return t.fetching
+	}
+	if t.last != nil {
+		wait := keysMinAge
+		if t.last.err != nil {
+			wait = keysRetry
+		}
+		if time.Since(t.last.at) < wait {
+			return t.last
+		}
+	}
+	f := &fetch{done: make(chan struct{})}
+	t.fetching = f
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), keysLimit)
 		defer cancel()
+		keys, err := t.load(ctx)
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if f.at, f.err = time.Now(), err; err == nil {
+			t.keys, t.fetched = keys, f.at
+		} else {
+			t.log.Warn("the issuer's keys could not be read", "issuer", t.Issuer, "error", err)
+		}
+		t.fetching, t.last = nil, f
+		close(f.done)
+	}()
+	return f
+}
+
+const maxKeySet = 1 << 20
+
+func (t *Token) load(ctx context.Context) (map[string]jose.JSONWebKey, error) {
+	var source io.ReadCloser
+	if strings.Contains(t.Keys, "://") {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.Keys, nil)
 		if err != nil {
 			return nil, err
@@ -144,18 +193,49 @@ func (t *Token) load(ctx context.Context) (*jose.JSONWebKeySet, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK {
+		if source = res.Body; res.StatusCode != http.StatusOK {
+			source.Close()
 			return nil, errors.New("keys not available")
 		}
-		if raw, err = io.ReadAll(io.LimitReader(res.Body, 1<<20)); err != nil {
+	} else {
+		file, err := os.Open(t.Keys)
+		if err != nil {
 			return nil, err
 		}
-	} else if raw, err = os.ReadFile(t.Keys); err != nil {
+		source = file
+	}
+	defer source.Close()
+	raw, err := io.ReadAll(io.LimitReader(source, maxKeySet))
+	if err != nil {
 		return nil, err
 	}
-	var set jose.JSONWebKeySet
-	return &set, json.Unmarshal(raw, &set)
+	return usableKeys(raw)
+}
+
+// usableKeys skips what it does not understand: an issuer may add a key of a new type beside those in use.
+func usableKeys(raw []byte) (map[string]jose.JSONWebKey, error) {
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, errors.New("not a key set")
+	}
+	keys, seen := map[string]jose.JSONWebKey{}, map[string]bool{}
+	for _, one := range set.Keys {
+		var key jose.JSONWebKey
+		if json.Unmarshal(one, &key) != nil || key.KeyID == "" || !key.IsPublic() || !key.Valid() {
+			continue
+		}
+		// Two keys under one ID leave it open which one signs.
+		if keys[key.KeyID] = key; seen[key.KeyID] {
+			delete(keys, key.KeyID)
+		}
+		seen[key.KeyID] = true
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("no usable key in the set")
+	}
+	return keys, nil
 }
 
 var (

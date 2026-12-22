@@ -113,6 +113,9 @@ func (s *Secrets) Open(reference string) (*Secret, error) {
 }
 
 func (h *Secret) Close() {
+	if h.entry == nil {
+		return
+	}
 	h.store.mu.Lock()
 	defer h.store.mu.Unlock()
 	h.entry.users--
@@ -231,7 +234,11 @@ func (e *secretEntry) current(ctx context.Context, maxStale time.Duration) ([]by
 
 func selectField(raw []byte, field string) (string, error) {
 	if field == "" {
-		return strings.TrimRight(string(raw), "\r\n"), nil
+		value := strings.TrimRight(string(raw), "\r\n")
+		if value == "" {
+			return "", ErrSecretUnavailable
+		}
+		return value, nil
 	}
 	var doc map[string]json.RawMessage
 	var value string
@@ -241,30 +248,20 @@ func selectField(raw []byte, field string) (string, error) {
 	return value, nil
 }
 
-// Refresh re-reads the named secrets now.
-func (s *Secrets) Refresh(ctx context.Context, sources []string) map[string]string {
-	out := map[string]string{}
-	for _, source := range sources {
-		s.mu.Lock()
-		e := s.entries[source]
-		s.mu.Unlock()
-		if e == nil {
-			continue
-		}
-		done := make(chan error, 1)
-		select {
-		case e.kick <- done:
-		case <-ctx.Done():
-			out[source] = "timed out"
-			continue
-		}
-		if <-done != nil {
-			out[source] = "failed"
-		} else {
-			out[source] = "ok"
-		}
+// reload reads the secret again now. The handle must stay open: without a user nobody would answer.
+func (h *Secret) reload(ctx context.Context) error {
+	done := make(chan error, 1)
+	select {
+	case h.entry.kick <- done:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return out
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // SecretStatus says how fresh a secret is, never what it is.

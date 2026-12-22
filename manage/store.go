@@ -1,6 +1,7 @@
 package manage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ type Store struct{ db *bbolt.DB }
 
 var (
 	bRevisions   = []byte("revisions")
+	bSpecs       = []byte("specs")
 	bSuspensions = []byte("suspensions")
 	bAudit       = []byte("audit")
 	bMeta        = []byte("meta")
@@ -25,7 +27,8 @@ var (
 
 var errConflict = errors.New("another revision is active")
 
-// Revision is one applied spec. A rollback is a new one with the old content.
+// Revision is one applied spec. A rollback is a new one with the old content. The spec is stored beside it, so a list
+// of revisions does not read them all.
 type Revision struct {
 	ID         int             `json:"revision"`
 	Hash       string          `json:"hash"`
@@ -54,7 +57,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("state %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bbolt.Tx) error {
-		for _, b := range [][]byte{bRevisions, bSuspensions, bAudit, bMeta} {
+		for _, b := range [][]byte{bRevisions, bSpecs, bSuspensions, bAudit, bMeta} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -122,14 +125,25 @@ func (s *Store) Current() (int, *core.Spec, error) {
 func (s *Store) Revision(n int) (*Revision, error) {
 	var r *Revision
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		if raw := tx.Bucket(bRevisions).Get(number(n)); raw != nil {
-			r = &Revision{}
-			return json.Unmarshal(raw, r)
+		raw := tx.Bucket(bRevisions).Get(number(n))
+		if raw == nil {
+			return nil
 		}
+		r = &Revision{}
+		if err := json.Unmarshal(raw, r); err != nil {
+			return err
+		}
+		r.Spec = bytes.Clone(tx.Bucket(bSpecs).Get(number(n)))
 		return nil
 	})
 	return r, err
 }
+
+var (
+	errNoRevision = errors.New("no such revision")
+	// errUnreadable: the revision is there, but this binary does not accept its spec.
+	errUnreadable = errors.New("the stored spec is not valid here")
+)
 
 // SpecOf reads the spec of a revision; an empty one for revision 0.
 func (s *Store) SpecOf(n int) (*core.Spec, error) {
@@ -141,50 +155,83 @@ func (s *Store) SpecOf(n int) (*core.Spec, error) {
 		if n == 0 {
 			return &core.Spec{APIVersion: core.APIVersion}, nil
 		}
-		return nil, fmt.Errorf("no revision %d", n)
+		return nil, fmt.Errorf("%w: %d", errNoRevision, n)
 	}
-	return core.ParseSpec(r.Spec)
+	spec, err := core.ReadStored(r.Spec)
+	if err != nil {
+		return nil, fmt.Errorf("%w: revision %d: %w", errUnreadable, n, err)
+	}
+	return spec, nil
 }
 
-// Put stores a spec as the next revision if `expected` is still the active one.
-func (s *Store) Put(spec *core.Spec, expected int, by string, rollbackOf int) (r Revision, err error) {
-	action := "apply"
+func actionOf(rollbackOf int) string {
 	if rollbackOf > 0 {
-		action = "rollback"
+		return "rollback"
 	}
+	return "apply"
+}
+
+// Put stores a spec as the next revision if `expected` is still the active one. The suspensions are those that already
+// follow the new spec: a crash must not leave a revision whose stops know only the old names.
+func (s *Store) Put(spec *core.Spec, suspensions []core.Suspension, expected int, by string, rollbackOf int) (r Revision, err error) {
 	err = s.db.Update(func(tx *bbolt.Tx) error {
 		active := readNumber(tx.Bucket(bMeta).Get(kActive))
 		if active != expected {
 			return errConflict
 		}
-		r = Revision{ID: active + 1, Hash: spec.Hash(), By: by, At: time.Now().UTC(), RollbackOf: rollbackOf, Spec: spec.Canonical()}
+		r = Revision{ID: active + 1, Hash: spec.Hash(), By: by, At: time.Now().UTC(), RollbackOf: rollbackOf}
 		if err := putJSON(tx.Bucket(bRevisions), number(r.ID), r); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bSpecs).Put(number(r.ID), spec.Canonical()); err != nil {
 			return err
 		}
 		if err := tx.Bucket(bMeta).Put(kActive, number(r.ID)); err != nil {
 			return err
 		}
-		return audit(tx, AuditRecord{Actor: by, Action: action, Revision: r.ID, Result: "ok"})
+		for _, x := range suspensions {
+			if err := putJSON(tx.Bucket(bSuspensions), []byte(x.ID), x); err != nil {
+				return err
+			}
+		}
+		return audit(tx, AuditRecord{Actor: by, Action: actionOf(rollbackOf), Revision: r.ID, Result: "ok"})
 	})
 	return r, err
 }
 
-func (s *Store) Revisions() ([]Revision, error) {
-	out := []Revision{}
+// Page asks for a part of a list, the newest first. Before 0 starts at the end.
+type Page struct {
+	Before uint64
+	Limit  int
+}
+
+func page[T any](s *Store, bucket []byte, p Page) ([]T, error) {
+	out := []T{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		return tx.Bucket(bRevisions).ForEach(func(_, raw []byte) error {
-			var r Revision
-			if err := json.Unmarshal(raw, &r); err != nil {
+		c := tx.Bucket(bucket).Cursor()
+		key, raw := c.Last()
+		if p.Before > 0 {
+			if k, _ := c.Seek(number(int(p.Before))); k != nil {
+				key, raw = c.Prev()
+			}
+		}
+		for ; key != nil && len(out) < p.Limit; key, raw = c.Prev() {
+			var item T
+			if err := json.Unmarshal(raw, &item); err != nil {
 				return err
 			}
-			r.Spec = nil
-			out = append(out, r)
-			return nil
-		})
+			out = append(out, item)
+		}
+		return nil
 	})
 	return out, err
 }
 
+func (s *Store) Revisions(p Page) ([]Revision, error) { return page[Revision](s, bRevisions, p) }
+
+func (s *Store) AuditLog(p Page) ([]AuditRecord, error) { return page[AuditRecord](s, bAudit, p) }
+
+// Suspensions are those in force.
 func (s *Store) Suspensions() ([]core.Suspension, error) {
 	out := []core.Suspension{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
@@ -193,16 +240,38 @@ func (s *Store) Suspensions() ([]core.Suspension, error) {
 			if err := json.Unmarshal(raw, &x); err != nil {
 				return err
 			}
-			out = append(out, x)
+			if !x.Expired() {
+				out = append(out, x)
+			}
 			return nil
 		})
 	})
 	return out, err
 }
 
+// dropExpired keeps the list short; the audit still has them.
+func dropExpired(b *bbolt.Bucket) error {
+	var ended [][]byte
+	err := b.ForEach(func(key, raw []byte) error {
+		var x core.Suspension
+		if err := json.Unmarshal(raw, &x); err != nil {
+			return err
+		}
+		if x.Expired() {
+			ended = append(ended, bytes.Clone(key))
+		}
+		return nil
+	})
+	for _, key := range ended {
+		err = errors.Join(err, b.Delete(key))
+	}
+	return err
+}
+
 func (s *Store) changeSuspensions(r AuditRecord, change func(*bbolt.Bucket) error) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		if err := change(tx.Bucket(bSuspensions)); err != nil {
+		b := tx.Bucket(bSuspensions)
+		if err := errors.Join(dropExpired(b), change(b)); err != nil {
 			return err
 		}
 		return audit(tx, r)
@@ -223,19 +292,4 @@ func (s *Store) Resume(id, by string) error {
 		}
 		return b.Delete([]byte(id))
 	})
-}
-
-func (s *Store) AuditLog() ([]AuditRecord, error) {
-	out := []AuditRecord{}
-	err := s.db.View(func(tx *bbolt.Tx) error {
-		return tx.Bucket(bAudit).ForEach(func(_, raw []byte) error {
-			var r AuditRecord
-			if err := json.Unmarshal(raw, &r); err != nil {
-				return err
-			}
-			out = append(out, r)
-			return nil
-		})
-	})
-	return out, err
 }

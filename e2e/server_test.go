@@ -127,7 +127,12 @@ func TestSuspensionCutsRunningCalls(t *testing.T) {
 		t.Fatal("a stop of one integration cut another")
 	}
 	p.ok("operator", "pause", "--upstream", "stream", "--reason", "incident")
-	if runs(ended, 3*time.Second) {
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Fatal("the cut stream looks complete")
+		}
+	case <-time.After(3 * time.Second):
 		t.Fatal("the stream outlived the stop")
 	}
 	pay.expect(t, 1)
@@ -215,6 +220,26 @@ func TestManagementFollowsItsCA(t *testing.T) {
 	w.admins = old
 	if out, err := p.ctl("viewer", "status"); err == nil {
 		t.Fatalf("the old CA is let in: %s", out)
+	}
+	// A session from before the change must not be a way around it.
+	pool := x509.NewCertPool()
+	pool.AddCert(w.servers.cert)
+	config := &tls.Config{RootCAs: pool, ServerName: "localhost", ClientSessionCache: tls.NewLRUClientSessionCache(4), Certificates: []tls.Certificate{w.admins.issue(time.Hour, people+"viewer").pair()}}
+	w.admins = newAuthority("third")
+	w.secret("admins", w.admins.pem())
+	eventually(t, "the third CA is let in", func() bool { _, err := p.ctl("viewer", "status"); return err == nil })
+	config.Certificates = []tls.Certificate{w.admins.issue(time.Hour, people+"viewer").pair()}
+	for i := range 3 {
+		c, err := tls.Dial("tcp", p.manage, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(c, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		_, _ = io.ReadAll(c)
+		if c.ConnectionState().DidResume {
+			t.Errorf("connection %d resumed a session", i)
+		}
+		c.Close()
 	}
 	w.remove("admins")
 	eventually(t, "without a CA nobody is let in", func() bool { _, err := p.ctl("viewer", "status"); return err != nil })

@@ -26,6 +26,7 @@ func newApp(b *Bootstrap, logs io.Writer) (*core.App, *slog.Logger, error) {
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: b.LogLevel}))
 	app, err := core.New(core.Config{
 		Providers: b.Providers, Refresh: time.Duration(b.Secrets.Refresh), MaxStale: time.Duration(b.Secrets.MaxStaleness), Network: b.Network,
+		CallerTimeout: time.Duration(b.CallerTimeout),
 	}, logger)
 	return app, logger, err
 }
@@ -65,7 +66,8 @@ func Check(b *Bootstrap, logs io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return app.Check(spec)
+	_, err = app.Check(spec)
+	return err
 }
 
 // Run serves until the context ends, then lets the running calls finish.
@@ -96,21 +98,26 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 		if err := controller.Restore(); err != nil {
 			return err
 		}
-		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger)
+		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger, b.CallerTimeout)
 		if err != nil {
 			return fmt.Errorf("management: %w", err)
 		}
+		// The client's certificate is checked in the handshake, so a connection that stays open would keep a role that
+		// was taken away.
+		management.server.SetKeepAlivesEnabled(false)
 		defer management.close()
 	} else {
 		spec, err := readSpec(b.Spec)
 		if err != nil {
 			return err
 		}
-		if err := app.Activate(spec, 0); err != nil {
+		next, err := app.Prepare(spec)
+		if err != nil {
 			return err
 		}
+		app.Publish(next, 0)
 	}
-	proxy, err := listen(ctx, app, b.Listen, b.TLS, "", app, logger)
+	proxy, err := listen(ctx, app, b.Listen, b.TLS, "", app, logger, b.CallerTimeout)
 	if err != nil {
 		return err
 	}
@@ -151,7 +158,7 @@ type listener struct {
 }
 
 // listen opens a port once its certificate is there: an instance that cannot serve must not look started.
-func listen(ctx context.Context, app *core.App, address string, pair KeyPair, clientCA string, handler http.Handler, log *slog.Logger) (*listener, error) {
+func listen(ctx context.Context, app *core.App, address string, pair KeyPair, clientCA string, handler http.Handler, log *slog.Logger, callerTimeout core.Duration) (*listener, error) {
 	material, err := newCertificate(app.Secrets, pair, clientCA, log)
 	if err != nil {
 		return nil, fmt.Errorf("tls: %w", err)
@@ -165,9 +172,17 @@ func listen(ctx context.Context, app *core.App, address string, pair KeyPair, cl
 		material.close()
 		return nil, err
 	}
+	patience := time.Duration(callerTimeout)
+	if patience == 0 {
+		patience = core.DefaultCallerTimeout
+	}
 	return &listener{
-		// Without a write timeout, as an answer may be a stream. The body has its own limit in the core.
-		server: &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: app.LibraryLog()},
+		// Both limits hold for a whole request and answer. Go lifts the first once the request is here, the core moves
+		// the second with every part of an answer, which may be a stream.
+		server: &http.Server{
+			Handler: handler, ReadHeaderTimeout: min(10*time.Second, patience), ReadTimeout: patience, WriteTimeout: patience,
+			IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: app.LibraryLog(),
+		},
 		socket: tls.NewListener(socket, &tls.Config{MinVersion: tls.VersionTLS13, GetConfigForClient: material.handshake}),
 		tls:    material,
 	}, nil

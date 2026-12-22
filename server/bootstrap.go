@@ -20,9 +20,11 @@ type Bootstrap struct {
 	TLS      KeyPair    `json:"tls"`
 	LogLevel slog.Level `json:"logLevel,omitempty"`
 	// GracePeriod is how long running calls may take to finish once the process is told to end.
-	GracePeriod core.Duration              `json:"gracePeriod,omitempty"`
-	Providers   map[string]json.RawMessage `json:"providers"`
-	Secrets     struct {
+	GracePeriod core.Duration `json:"gracePeriod,omitempty"`
+	// CallerTimeout is how long a caller may take to send a whole request, or to accept a part of an answer.
+	CallerTimeout core.Duration              `json:"callerTimeout,omitempty"`
+	Providers     map[string]json.RawMessage `json:"providers"`
+	Secrets       struct {
 		Refresh      core.Duration `json:"refresh,omitempty"`
 		MaxStaleness core.Duration `json:"maxStaleness,omitempty"`
 	} `json:"secrets,omitempty"`
@@ -74,7 +76,7 @@ func (b *Bootstrap) check() error {
 	if b.Listen == "" || b.TLS.Certificate == "" || b.TLS.Key == "" {
 		return errors.New("listen, tls.certificate and tls.key are required")
 	}
-	if b.GracePeriod < 0 || b.Secrets.Refresh < 0 || b.Secrets.MaxStaleness < 0 {
+	if b.GracePeriod < 0 || b.CallerTimeout < 0 || b.Secrets.Refresh < 0 || b.Secrets.MaxStaleness < 0 {
 		return errors.New("a duration is negative")
 	}
 	m := b.Management

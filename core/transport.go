@@ -24,6 +24,7 @@ type transport struct {
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
+	timeout       time.Duration
 }
 
 func newTransport(ctx *Context, u *Upstream) (*transport, error) {
@@ -38,7 +39,7 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	t := &transport{app: ctx.App, origin: origin, reads: ctx.App.Network.newTransport(true, timeout), writes: ctx.App.Network.newTransport(false, timeout)}
+	t := &transport{app: ctx.App, origin: origin, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	for _, raw := range u.Auth {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
@@ -52,11 +53,12 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 func (t *transport) close() { t.reads.CloseIdleConnections() }
 
 // passed are the caller's headers that reach a vendor. Some vendors choose the account, the operation or the method by
-// a header, and no rule would have judged it.
+// a header, and no rule would have judged it. Range is not here: a credential the vendor echoes could be read in two
+// halves, and the mask would know neither.
 var passed = map[string]bool{
 	"accept": true, "accept-language": true, "content-type": true, "content-language": true,
 	"idempotency-key": true, "if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
-	"range": true, "user-agent": true,
+	"user-agent": true,
 }
 
 // foldHeader joins the spellings that servers behind a CGI-like interface cannot tell apart.
@@ -85,8 +87,10 @@ func (t *transport) outgoingHeader(in http.Header) http.Header {
 }
 
 // send carries out the decision. The answer's body must be closed; its header is safe to pass on and its body is
-// masked.
-func (t *transport) send(ctx context.Context, d *Decision, header http.Header) (*http.Response, error) {
+// masked. One limit covers everything up to the answer's header, a slow upload included. It ends the call by cancel.
+func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d *Decision, header http.Header) (*http.Response, error) {
+	limit := time.AfterFunc(t.timeout, func() { cancel(FailBeforeSend("timeout")) })
+	defer limit.Stop()
 	call := &Call{Decision: d, Header: t.outgoingHeader(header)}
 	for _, a := range t.auths {
 		if err := a.Apply(ctx, call); err != nil {
@@ -98,10 +102,6 @@ func (t *transport) send(ctx context.Context, d *Decision, header http.Header) (
 			}
 			return nil, f
 		}
-	}
-	// A slow secret may have taken a while; an operator's stop in the meantime still counts.
-	if f := t.app.brake.check(d); f != nil {
-		return nil, f
 	}
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
@@ -129,6 +129,11 @@ func (t *transport) send(ctx context.Context, d *Decision, header http.Header) (
 	if err != nil {
 		return nil, classify(ctx, err, connected.Load())
 	}
+	if !limit.Stop() {
+		res.Body.Close()
+		return nil, FailAfterSend("timeout")
+	}
+	res.Body = &patient{res.Body, limit, t.timeout}
 	return t.answer(call, res)
 }
 
@@ -199,31 +204,73 @@ func (t *transport) answer(call *Call, res *http.Response) (*http.Response, erro
 	return res, nil
 }
 
-// deliver passes the answer on. An answer of unknown length may be a stream, so its parts go out as they come. One
-// that breaks off must not look complete, so the caller's connection breaks too.
-func deliver(w http.ResponseWriter, res *http.Response) {
+// patient ends the call when the vendor falls silent in the middle of its answer.
+type patient struct {
+	io.ReadCloser
+	limit   *time.Timer
+	timeout time.Duration
+}
+
+func (p *patient) Read(b []byte) (int, error) {
+	p.limit.Reset(p.timeout)
+	defer p.limit.Stop()
+	return p.ReadCloser.Read(b)
+}
+
+// deliver passes the answer on. The header goes out at once: a caller that saw nothing of an answer may send the call
+// again. An answer of unknown length may be a stream, so its parts go out as they come.
+func deliver(ctx context.Context, w *recorder, res *http.Response) error {
 	defer res.Body.Close()
+	// Only a deadline in the past frees a write to a caller that has stopped reading.
+	release := onEnd(ctx, func() { _ = w.connection.SetWriteDeadline(time.Unix(1, 0)) })
+	defer release()
 	for name, values := range res.Header {
 		w.Header()[name] = values
 	}
 	w.Header().Set(HeaderResult, string(Answered))
+	out := &delivery{ctx: ctx, to: w, eager: res.ContentLength < 0}
+	if err := out.ready(); err != nil {
+		return err
+	}
 	w.WriteHeader(res.StatusCode)
-	out := io.Writer(w)
-	if res.ContentLength < 0 {
-		out = flushing{w}
-		_ = http.NewResponseController(w).Flush()
+	if err := w.connection.Flush(); err != nil {
+		return err
 	}
 	if _, err := io.Copy(out, onlyReader{res.Body}); err != nil {
-		panic(http.ErrAbortHandler)
+		return err
 	}
+	if err := out.ready(); err != nil {
+		return err
+	}
+	if err := w.connection.Flush(); err != nil {
+		return err
+	}
+	// The server may still write the end of a stream.
+	release()
+	w.extend()
+	return nil
 }
 
-type flushing struct{ http.ResponseWriter }
+type delivery struct {
+	ctx   context.Context
+	to    *recorder
+	eager bool
+}
 
-func (f flushing) Write(p []byte) (int, error) {
-	n, err := f.ResponseWriter.Write(p)
-	if err == nil {
-		err = http.NewResponseController(f.ResponseWriter).Flush()
+// ready gives the next write its time. It looks at the context after that, or it could undo the deadline of a call
+// that has just ended.
+func (d *delivery) ready() error {
+	d.to.extend()
+	return d.ctx.Err()
+}
+
+func (d *delivery) Write(p []byte) (int, error) {
+	if err := d.ready(); err != nil {
+		return 0, err
+	}
+	n, err := d.to.Write(p)
+	if err == nil && d.eager {
+		err = d.to.connection.Flush()
 	}
 	return n, err
 }

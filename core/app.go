@@ -21,7 +21,9 @@ type Config struct {
 	Providers map[string]json.RawMessage
 	// Refresh is how often a secret is read again, MaxStale how long one may be used that can no longer be read.
 	Refresh, MaxStale time.Duration
-	Network           *Network
+	// CallerTimeout is how long a caller may take to accept a part of the answer.
+	CallerTimeout time.Duration
+	Network       *Network
 }
 
 // App owns the secrets, the active snapshot and the suspensions.
@@ -29,9 +31,9 @@ type App struct {
 	Secrets *Secrets
 	Network *Network
 
-	schemes []string
-	log     *slog.Logger
-	context *Context
+	log           *slog.Logger
+	context       *Context
+	callerTimeout time.Duration
 	// exchange opens a new connection every time, so a module's own request is never repeated behind our back.
 	exchange *http.Transport
 	brake    *brake
@@ -40,23 +42,31 @@ type App struct {
 	active *Snapshot
 }
 
-const exchangeTimeout = 10 * time.Second
+const (
+	exchangeTimeout = 10 * time.Second
+	// DefaultCallerTimeout bounds a caller that is slow to send a request or to take an answer.
+	DefaultCallerTimeout = 30 * time.Second
+)
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, brake: newBrake()}
+	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}
 	if err := a.Network.provision(); err != nil {
 		return nil, fmt.Errorf("network: %w", err)
 	}
-	a.exchange = a.Network.newTransport(false, exchangeTimeout)
+	a.exchange = a.Network.newTransport(false)
+	a.exchange.ResponseHeaderTimeout = exchangeTimeout
 	if config.Refresh <= 0 {
 		config.Refresh = time.Minute
 	}
 	if config.MaxStale <= 0 {
 		config.MaxStale = 15 * time.Minute
+	}
+	if a.callerTimeout <= 0 {
+		a.callerTimeout = DefaultCallerTimeout
 	}
 	a.context = &Context{App: a, Log: logger}
 	providers := map[string]SecretProvider{}
@@ -68,7 +78,6 @@ func New(config Config, logger *slog.Logger) (*App, error) {
 		}
 		providers[scheme] = p
 	}
-	a.schemes = SortedKeys(providers)
 	a.Secrets = NewSecrets(providers, config.Refresh, config.MaxStale, logger)
 	log.SetFlags(0)
 	log.SetOutput(withheld{logger})
@@ -80,34 +89,38 @@ func (a *App) LibraryLog() *log.Logger { return log.New(withheld{a.log}, "", 0) 
 
 // Close releases everything. No call may be running.
 func (a *App) Close() {
-	a.swap(nil)
+	a.Publish(nil, 0)
 	a.context.close()
 }
 
 // Stop refuses new calls and ends the running ones, so their callers still learn whether the vendor may have them.
 func (a *App) Stop() { a.brake.stop() }
 
-// Check builds the spec and throws the result away: the same check as Activate, without the effect.
-func (a *App) Check(spec *Spec) error {
-	s, err := a.build(spec, 0)
-	if err == nil {
-		s.close()
-	}
-	return err
-}
-
-// Activate builds the spec beside the running one and switches new requests to it. On an error nothing changes.
-func (a *App) Activate(spec *Spec, revision int) error {
-	s, err := a.build(spec, revision)
+// Check says whether the spec can run and lists the secrets it needs, without reading any.
+func (a *App) Check(spec *Spec) ([]Ref, error) {
+	s, err := a.build(spec, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	a.swap(s)
-	a.log.Info("revision active", "revision", revision)
-	return nil
+	defer s.Close()
+	var refs []Ref
+	for _, h := range s.context.secrets {
+		if !slices.Contains(refs, h.Ref) {
+			refs = append(refs, h.Ref)
+		}
+	}
+	return refs, nil
 }
 
-func (a *App) swap(next *Snapshot) {
+// Prepare builds the spec beside the running one, ready for Publish. What is not published must be closed.
+func (a *App) Prepare(spec *Spec) (*Snapshot, error) { return a.build(spec, false) }
+
+// Publish switches new requests to the snapshot. It cannot fail.
+func (a *App) Publish(next *Snapshot, revision int) {
+	if next != nil {
+		next.Revision = revision
+		a.log.Info("revision active", "revision", revision)
+	}
 	a.mu.Lock()
 	old := a.active
 	a.active = next
@@ -115,7 +128,7 @@ func (a *App) swap(next *Snapshot) {
 	if old != nil {
 		go func() {
 			old.inUse.Wait()
-			old.close()
+			old.Close()
 		}()
 	}
 }
@@ -162,11 +175,7 @@ func (a *App) Explain(q *Request, contentType string, body []byte) (Verdict, err
 	}
 	v = Verdict{Grant: names[0]}
 	if body != nil {
-		doc, err := u.format.Read(contentType, body)
-		if err != nil {
-			return Verdict{Grant: v.Grant, Reason: "body-unreadable"}, nil
-		}
-		if v = s.judgeBody(names, doc); !v.Allowed() {
+		if v, _ = s.judgeBody(names, u, contentType, body, q.Target); !v.Allowed() {
 			return v, nil
 		}
 	}
@@ -185,32 +194,33 @@ func (a *App) Do(req *http.Request) (*http.Response, error) {
 	return a.exchange.RoundTrip(req)
 }
 
-// RefreshUpstream re-reads every secret an upstream refers to.
-func (a *App) RefreshUpstream(ctx context.Context, name string) (map[string]string, error) {
-	_, spec := a.Active()
-	if spec == nil || spec.Upstreams[name] == nil {
-		return nil, fmt.Errorf("no active upstream %q", name)
+// RefreshUpstream re-reads every secret of an upstream and says of each source how it went.
+func (a *App) RefreshUpstream(ctx context.Context, name string) (outcome map[string]string, err error) {
+	s, f := a.acquire()
+	if f != nil {
+		return nil, f
 	}
-	refs, err := a.references(spec.Upstreams[name])
-	if err != nil {
-		return nil, err
+	// The snapshot keeps the secrets in use until the end.
+	defer s.inUse.Done()
+	u := s.upstreams[name]
+	if u == nil {
+		return nil, nil
 	}
-	var sources []string
-	for _, ref := range refs {
-		if !slices.Contains(sources, ref.source()) {
-			sources = append(sources, ref.source())
+	outcome = map[string]string{}
+	for _, h := range u.secrets {
+		if source := h.Ref.source(); outcome[source] == "" {
+			outcome[source] = "ok"
+			if h.reload(ctx) != nil {
+				outcome[source] = "failed"
+			}
 		}
 	}
-	return a.Secrets.Refresh(ctx, sources), nil
+	return outcome, nil
 }
 
-// Unreadable names the references of a spec that give no value now. It warns and does not refuse: one vendor's
-// missing secret must not keep a revision for the others, or a rollback, from being applied.
-func (a *App) Unreadable(ctx context.Context, spec *Spec) ([]string, error) {
-	refs, err := a.references(spec.Upstreams)
-	if err != nil {
-		return nil, err
-	}
+// Unreadable names the references that give no value now. It warns and does not refuse: one vendor's missing secret
+// must not keep a revision for the others, or a rollback, from being applied.
+func (a *App) Unreadable(ctx context.Context, refs []Ref) ([]string, error) {
 	// All are opened first, so they load at the same time.
 	var opened []*Secret
 	defer func() {
@@ -229,25 +239,6 @@ func (a *App) Unreadable(ctx context.Context, spec *Spec) ([]string, error) {
 	for _, h := range opened {
 		if _, _, err := h.Get(ctx); err != nil {
 			out = append(out, h.Ref.String())
-		}
-	}
-	return out, nil
-}
-
-// references finds the secret references anywhere in a part of a spec, modules' configuration included.
-func (a *App) references(part any) ([]Ref, error) {
-	raw, err := json.Marshal(part)
-	if err != nil {
-		return nil, err
-	}
-	fields, err := FlattenJSON(raw)
-	if err != nil {
-		return nil, err
-	}
-	var out []Ref
-	for _, f := range fields {
-		if ref, err := ParseRef(f.Value); err == nil && slices.Contains(a.schemes, ref.Scheme) && !slices.Contains(out, ref) {
-			out = append(out, ref)
 		}
 	}
 	return out, nil

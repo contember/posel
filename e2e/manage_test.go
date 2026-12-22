@@ -325,10 +325,14 @@ func TestRoles(t *testing.T) {
 		"plan":    {"plan", "-f", spec},
 		"apply":   {"apply", "-f", spec, "--if-revision", "99"},
 		"audit":   {"audit"},
+		"resume":  {"resume", "nothing"}, "rollback": {"rollback", "--to", "1", "--if-revision", "99"}, "validate": {"validate", "-f", spec},
+		"revisions": {"revisions"}, "suspensions": {"suspensions"}, "spec": {"spec"},
 	}
 	may := map[string][]string{
-		"viewer": {"status", "explain"}, "operator": {"status", "explain", "pause", "refresh"},
-		"deployer": {"status", "explain", "plan", "apply"}, "auditor": {"audit"}, "stranger": {},
+		"viewer": {}, "operator": {"pause", "resume", "refresh"}, "deployer": {"plan", "validate", "apply", "rollback"}, "auditor": {"audit"}, "stranger": {},
+	}
+	for _, who := range []string{"viewer", "operator", "deployer"} {
+		may[who] = append(may[who], "status", "explain", "revisions", "suspensions", "spec")
 	}
 	for who, allowed := range may {
 		for name, args := range commands {

@@ -14,7 +14,7 @@ import (
 
 func init() { core.Register("secrets.aws_secrets_manager", func() any { return new(AWS) }) }
 
-// AWS reads `aws-sm://name` from Secrets Manager with the role Posel itself runs under.
+// AWS reads `aws://name` from Secrets Manager with the role Posel itself runs under.
 type AWS struct {
 	Region string `json:"region"`
 	// Endpoint replaces the service's address, for tests.

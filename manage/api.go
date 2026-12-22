@@ -3,6 +3,7 @@ package manage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -39,6 +40,17 @@ type ExplainRequest struct {
 	Body        *string `json:"body,omitempty"`
 }
 
+type refreshed struct {
+	OK      bool              `json:"ok"`
+	Secrets map[string]string `json:"secrets"`
+}
+
+// stored is the revision that should run. Active is false when this instance could not take it.
+type stored struct {
+	*Revision
+	Active bool `json:"active"`
+}
+
 type explained struct {
 	Allowed bool `json:"allowed"`
 	core.Verdict
@@ -51,18 +63,22 @@ type route struct {
 
 var routes = map[string]route{
 	"GET /v1/spec": {Viewer, func(c *Controller, _ *http.Request, _ string) (any, error) {
-		active, err := c.store.Active()
+		desired, err := c.store.Active()
 		if err != nil {
 			return nil, err
 		}
-		r, err := c.store.Revision(active)
-		if r == nil && err == nil {
+		r, err := c.store.Revision(desired)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil {
 			return nil, &problem{http.StatusNotFound, "nothing applied yet"}
 		}
-		return r, err
+		running, _ := c.app.Active()
+		return stored{r, running == desired}, nil
 	}},
 	"GET /v1/status":      {Viewer, func(c *Controller, _ *http.Request, _ string) (any, error) { return c.status() }},
-	"GET /v1/revisions":   {Viewer, func(c *Controller, _ *http.Request, _ string) (any, error) { return c.store.Revisions() }},
+	"GET /v1/revisions":   {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) { return list(r, c.store.Revisions) }},
 	"GET /v1/suspensions": {Viewer, func(c *Controller, _ *http.Request, _ string) (any, error) { return c.store.Suspensions() }},
 	"POST /v1/explain": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) {
 		var q ExplainRequest
@@ -84,24 +100,23 @@ var routes = map[string]route{
 		return explained{v.Allowed(), v}, nil
 	}},
 	"POST /v1/validate": {Deployer, func(c *Controller, r *http.Request, _ string) (any, error) {
-		_, err := c.readSpec(r)
+		_, _, err := c.readSpec(r)
 		return map[string]bool{"valid": err == nil}, err
 	}},
 	"POST /v1/plan": {Deployer, func(c *Controller, r *http.Request, _ string) (any, error) {
-		spec, err := c.readSpec(r)
+		spec, refs, err := c.readSpec(r)
 		if err != nil {
 			return nil, err
 		}
-		active, current, err := c.store.Current()
+		active, unchanged, changes, err := c.changesTo(spec)
 		if err != nil {
 			return nil, err
 		}
-		changes := Diff(current, spec)
-		missing, err := c.app.Unreadable(r.Context(), spec)
+		missing, err := c.app.Unreadable(r.Context(), refs)
 		if err != nil {
 			return nil, err
 		}
-		out := applied{Revision: active, Unchanged: len(changes) == 0, Changes: changes}
+		out := applied{Revision: active, Unchanged: unchanged, Changes: changes}
 		for _, ref := range missing {
 			out.Changes = append(out.Changes, "! secret "+ref+" cannot be read")
 		}
@@ -117,7 +132,7 @@ var routes = map[string]route{
 		}
 		spec, err := core.ParseSpec([]byte(q.Spec))
 		if err != nil {
-			return nil, &problem{http.StatusUnprocessableEntity, err.Error()}
+			return nil, c.reject(AuditRecord{Actor: by, Action: "apply", Revision: *q.IfRevision, Result: "invalid"}, http.StatusUnprocessableEntity, err.Error())
 		}
 		return c.apply(spec, *q.IfRevision, by, 0)
 	}},
@@ -130,8 +145,16 @@ var routes = map[string]route{
 			return nil, &problem{http.StatusBadRequest, "to and ifRevision are required"}
 		}
 		spec, err := c.store.SpecOf(q.To)
-		if err != nil {
-			return nil, &problem{http.StatusNotFound, err.Error()}
+		rejected := AuditRecord{Actor: by, Action: "rollback", Revision: *q.IfRevision}
+		switch {
+		case errors.Is(err, errNoRevision):
+			rejected.Result = "unknown"
+			return nil, c.reject(rejected, http.StatusNotFound, err.Error())
+		case errors.Is(err, errUnreadable):
+			rejected.Result = "invalid"
+			return nil, c.reject(rejected, http.StatusUnprocessableEntity, err.Error())
+		case err != nil:
+			return nil, err
 		}
 		return c.apply(spec, *q.IfRevision, by, q.To)
 	}},
@@ -150,32 +173,69 @@ var routes = map[string]route{
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
 		}
-		out, err := c.app.RefreshUpstream(r.Context(), q.Upstream)
+		outcome, err := c.app.RefreshUpstream(r.Context(), q.Upstream)
 		if err != nil {
-			return nil, &problem{http.StatusNotFound, err.Error()}
+			return nil, &problem{http.StatusServiceUnavailable, err.Error()}
 		}
-		return out, c.store.Audit(AuditRecord{Actor: by, Action: "refresh", Target: "upstream/" + q.Upstream, Result: "ok"})
+		record := AuditRecord{Actor: by, Action: "refresh", Target: "upstream/" + q.Upstream, Result: "ok"}
+		if outcome == nil {
+			record.Result = "unknown"
+			return nil, c.reject(record, http.StatusNotFound, fmt.Sprintf("no active upstream %q", q.Upstream))
+		}
+		out := refreshed{OK: true, Secrets: outcome}
+		for _, how := range outcome {
+			if how != "ok" {
+				out.OK, record.Result = false, "failed"
+			}
+		}
+		return out, c.store.Audit(record)
 	}},
-	"GET /v1/audit": {Auditor, func(c *Controller, _ *http.Request, _ string) (any, error) { return c.store.AuditLog() }},
+	"GET /v1/audit": {Auditor, func(c *Controller, r *http.Request, _ string) (any, error) { return list(r, c.store.AuditLog) }},
 }
 
-func (c *Controller) readSpec(r *http.Request) (*core.Spec, error) {
+const (
+	defaultPage = 100
+	maxPage     = 1000
+)
+
+// list answers with one page: `limit` items before the one numbered `before`.
+func list[T any](r *http.Request, read func(Page) ([]T, error)) (any, error) {
+	p := Page{Limit: defaultPage}
+	for name, set := range map[string]func(uint64){"before": func(n uint64) { p.Before = n }, "limit": func(n uint64) { p.Limit = int(min(n, maxPage)) }} {
+		if text := r.URL.Query().Get(name); text != "" {
+			n, err := strconv.ParseUint(text, 10, 63)
+			if err != nil || n == 0 {
+				return nil, &problem{http.StatusBadRequest, name + " must be a positive number"}
+			}
+			set(n)
+		}
+	}
+	return read(p)
+}
+
+func (c *Controller) readSpec(r *http.Request) (*core.Spec, []core.Ref, error) {
 	var q planRequest
 	if err := readJSON(r, &q); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var refs []core.Ref
 	spec, err := core.ParseSpec([]byte(q.Spec))
 	if err == nil {
-		err = c.app.Check(spec)
+		refs, err = c.app.Check(spec)
 	}
 	if err != nil {
-		return nil, &problem{http.StatusUnprocessableEntity, err.Error()}
+		return nil, nil, &problem{http.StatusUnprocessableEntity, err.Error()}
 	}
-	return spec, nil
+	return spec, refs, nil
 }
 
+const maxRequest = 4 << 20
+
 func readJSON(r *http.Request, v any) error {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequest+1))
+	if len(raw) > maxRequest {
+		return &problem{http.StatusRequestEntityTooLarge, "the request is too large"}
+	}
 	if err == nil {
 		err = core.DecodeJSON(raw, v)
 	}
@@ -195,14 +255,13 @@ func (c *Controller) Handler() http.Handler {
 				reply(w, http.StatusUnauthorized, map[string]string{"error": "a client certificate with one URI SAN is required"})
 				return
 			}
-			if !slices.Contains(c.roles[by], rt.role) {
-				if err := c.store.Audit(AuditRecord{Actor: by, Action: pattern, Result: "forbidden"}); err != nil {
-					c.log.Error("a refusal is not in the audit", "actor", by, "route", pattern, "error", err)
-				}
-				reply(w, http.StatusForbidden, map[string]string{"error": "the role " + rt.role + " is required"})
-				return
+			var out any
+			var err error
+			if slices.Contains(c.roles[by], rt.role) {
+				out, err = rt.run(c, r, by)
+			} else {
+				err = c.reject(AuditRecord{Actor: by, Action: pattern, Result: "forbidden"}, http.StatusForbidden, "the role "+rt.role+" is required")
 			}
-			out, err := rt.run(c, r, by)
 			var p *problem
 			switch {
 			case errors.As(err, &p):

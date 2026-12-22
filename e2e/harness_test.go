@@ -3,6 +3,7 @@ package e2e
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -362,6 +363,7 @@ type options struct {
 	extra      string
 	hosts      string // what the bootstrap allows; *.example.com when empty
 	env        []string
+	program    string // another build than the shared one
 }
 
 // indent moves a YAML block under a key.
@@ -406,7 +408,7 @@ func (w *world) start(o options) *posel {
 	}
 	config := w.bootstrap(&o)
 	p := &posel{w: w, addr: o.addr, manage: o.manage, log: &syncBuffer{}, exited: make(chan struct{})}
-	p.cmd = exec.Command(program, "run", "--config", config)
+	p.cmd = exec.Command(cmp.Or(o.program, program), "run", "--config", config)
 	p.cmd.Env = append([]string{"GORACE=" + noWait, "HOME=" + w.dir, "PATH=" + os.Getenv("PATH"), "HTTPS_PROXY=http://127.0.0.1:9"}, o.env...)
 	p.cmd.Stdout, p.cmd.Stderr = p.log, p.log
 	if err := p.cmd.Start(); err != nil {

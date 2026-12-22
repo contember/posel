@@ -117,9 +117,9 @@ func TestRules(t *testing.T) {
 		{Rule{Max: number("10")}, Field{Kind: Null}, false},
 		{Rule{In: []json.RawMessage{[]byte(`"1"`)}}, Field{Value: "1", Kind: Number}, false},
 		{Rule{In: []json.RawMessage{[]byte(`false`)}}, Field{Value: "false", Kind: String}, false},
-		{Rule{Pattern: "a|b"}, Field{Value: "ab", Kind: String}, false},
-		{Rule{Pattern: "a"}, Field{Value: "a\n", Kind: String}, false},
-		{Rule{MaxLength: 2}, Field{Value: "áé", Kind: String}, true},
+		{Rule{Pattern: new("a|b")}, Field{Value: "ab", Kind: String}, false},
+		{Rule{Pattern: new("a")}, Field{Value: "a\n", Kind: String}, false},
+		{Rule{MaxLength: new(2)}, Field{Value: "áé", Kind: String}, true},
 	} {
 		if err := c.rule.prepare(); err != nil {
 			t.Fatal(err)

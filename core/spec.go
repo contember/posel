@@ -1,20 +1,16 @@
 package core
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
-
-	"go.yaml.in/yaml/v3"
 )
 
 const APIVersion = "posel/v1"
@@ -30,7 +26,7 @@ type Spec struct {
 }
 
 type Principal struct {
-	Identities []Identity `json:"identities"`
+	Identities []Identity `json:"identities,omitempty"`
 }
 
 // Identity is a subject as one trust proves it: a role ARN of a token, a URI SAN of a certificate.
@@ -76,28 +72,27 @@ func ParseSpec(doc []byte) (*Spec, error) {
 	if err := DecodeYAML(doc, &spec); err != nil {
 		return nil, err
 	}
-	if spec.APIVersion != APIVersion {
-		return nil, fmt.Errorf("apiVersion must be %q", APIVersion)
-	}
-	return &spec, spec.check()
+	return spec.checked()
 }
 
-// DecodeYAML goes through JSON, so module configuration keeps its raw form and each module decodes its part
-// strictly.
-func DecodeYAML(doc []byte, target any) error {
-	dec := yaml.NewDecoder(bytes.NewReader(doc))
-	var tree any
-	if err := dec.Decode(&tree); err != nil {
-		return fmt.Errorf("yaml: %w", err)
+// ReadStored reads the form Canonical makes. A spec is activated only after it has gone through both, or a restart
+// could change what is allowed.
+func ReadStored(raw []byte) (*Spec, error) {
+	var spec Spec
+	if err := DecodeJSON(raw, &spec); err != nil {
+		return nil, err
 	}
-	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return errors.New("yaml: only one document is allowed")
+	return spec.checked()
+}
+
+func (s *Spec) checked() (*Spec, error) {
+	if s.APIVersion != APIVersion {
+		return nil, fmt.Errorf("apiVersion must be %q", APIVersion)
 	}
-	raw, err := json.Marshal(tree)
-	if err != nil {
-		return fmt.Errorf("yaml: %w", err)
+	if err := s.check(); err != nil {
+		return nil, err
 	}
-	return DecodeJSON(raw, target)
+	return s, nil
 }
 
 var idPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -268,6 +263,9 @@ func (g *Grant) prepare(u *Upstream) error {
 	if g.judgesBody() && u.Body == nil {
 		return errors.New("operation and fields need the upstream to name a body format")
 	}
+	if g.Fields != nil && len(g.Fields) == 0 {
+		return errors.New("fields is empty: name the fields, or leave it out for a request without a body")
+	}
 	return nil
 }
 
@@ -298,19 +296,11 @@ func (g *Grant) matchPath(t *Target) bool {
 	return true
 }
 
-// Canonical is the spec as the store, the diff and the hash see it: independent of YAML layout and key order.
+// Canonical is the one form of the spec that is hashed, compared, stored and activated.
 func (s *Spec) Canonical() []byte {
-	raw, err := json.Marshal(s)
+	out, err := json.Marshal(s)
 	if err != nil {
 		panic(err) // the spec was itself decoded from JSON
-	}
-	var tree any
-	if err := json.Unmarshal(raw, &tree); err != nil {
-		panic(err)
-	}
-	out, err := json.Marshal(tree)
-	if err != nil {
-		panic(err)
 	}
 	return out
 }

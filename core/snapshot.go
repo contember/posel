@@ -4,15 +4,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 )
 
 // IdentitySource proves who calls. Its modules are of the kind `identity`.
 type IdentitySource interface {
-	// Identify returns the proven subject, or "" when the request carries no proof from this source. An error means
-	// that there is a proof and it is wrong.
+	// Identify returns the proven subject, or "" when the request carries no proof for this source. An error means
+	// that there is a proof and it is wrong, or ErrIdentityUnavailable that it cannot be judged now.
 	Identify(r *http.Request) (string, error)
 }
+
+// ErrIdentityUnavailable says that the caller did nothing wrong and may try again.
+var ErrIdentityUnavailable = errors.New("identity cannot be checked now")
 
 // Snapshot is one revision of the spec, built and ready. Requests hold on to the snapshot they started with.
 type Snapshot struct {
@@ -31,22 +35,24 @@ type builtUpstream struct {
 	*Upstream
 	format    BodyFormat
 	transport *transport
+	secrets   []*Secret
 }
 
 // build loads every module of the spec in a context of its own, so one snapshot can replace another while calls run.
-func (a *App) build(spec *Spec, revision int) (*Snapshot, error) {
+func (a *App) build(spec *Spec, checking bool) (*Snapshot, error) {
 	s := &Snapshot{
-		Revision: revision, Spec: spec, context: &Context{App: a, Log: a.log},
+		Spec: spec, context: &Context{App: a, Log: a.log, checking: checking},
 		upstreams: map[string]*builtUpstream{}, hosts: map[string]string{}, trusts: map[string]IdentitySource{}, owners: map[Identity]string{},
 	}
 	if err := s.load(); err != nil {
-		s.close()
+		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Snapshot) close() {
+// Close releases a snapshot that was never published.
+func (s *Snapshot) Close() {
 	for _, u := range s.upstreams {
 		u.transport.close()
 	}
@@ -77,6 +83,16 @@ func (s *Snapshot) load() error {
 		s.upstreams[name] = b
 		s.hosts[b.host()] = name
 	}
+	for _, name := range SortedKeys(s.Spec.Grants) {
+		g := s.Spec.Grants[name]
+		u := s.upstreams[g.Upstream]
+		if u == nil || u.format == nil {
+			continue
+		}
+		if known := u.format.Operations(); g.Operation != "" && !slices.Contains(known, g.Operation) || g.Operation == "" && g.Fields != nil && known != nil {
+			errs = append(errs, fmt.Errorf("grant %s: operation %q is not one of %v", name, g.Operation, known))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -86,7 +102,9 @@ func (b *builtUpstream) load(ctx *Context) (err error) {
 			return err
 		}
 	}
+	first := len(ctx.secrets)
 	b.transport, err = newTransport(ctx, b.Upstream)
+	b.secrets = ctx.secrets[first:]
 	return err
 }
 
@@ -96,6 +114,9 @@ func (s *Snapshot) identify(r *http.Request) (string, []Identity, *Failure) {
 	var proven []Identity
 	for _, name := range SortedKeys(s.trusts) {
 		subject, err := s.trusts[name].Identify(r)
+		if errors.Is(err, ErrIdentityUnavailable) {
+			return "", nil, RefuseStatus("identity-unavailable", http.StatusServiceUnavailable)
+		}
 		if err != nil {
 			return "", nil, RefuseStatus("identity-invalid", http.StatusUnauthorized)
 		}
@@ -178,8 +199,22 @@ func (s *Snapshot) candidates(q *Request) ([]string, Verdict) {
 func (g *Grant) judgesBody() bool { return g.Operation != "" || g.Fields != nil }
 
 // judgeBody picks the grant among the candidates once the body is read.
-func (s *Snapshot) judgeBody(names []string, doc *Document) Verdict {
-	miss := Verdict{Reason: "no-grant"}
+func (s *Snapshot) judgeBody(names []string, u *builtUpstream, contentType string, raw []byte, target *Target) (Verdict, *Document) {
+	miss := Verdict{Grant: names[0], Reason: "body-unreadable"}
+	if int64(len(raw)) > u.maxBody() {
+		miss.Reason = "body-too-large"
+		return miss, nil
+	}
+	doc, err := u.format.Read(contentType, raw)
+	if err != nil {
+		return miss, nil
+	}
+	// Some servers merge the query with the body and let one win.
+	for _, p := range target.Query {
+		if doc.has(p.Name) {
+			return Verdict{names[0], "query-refused", p.Name}, nil
+		}
+	}
 	for _, name := range names {
 		g := s.Spec.Grants[name]
 		if g.Operation != doc.Operation {
@@ -190,7 +225,14 @@ func (s *Snapshot) judgeBody(names []string, doc *Document) Verdict {
 			miss = Verdict{name, "field-refused", field}
 			continue
 		}
-		return Verdict{Grant: name}
+		return Verdict{Grant: name}, doc
 	}
-	return miss
+	return miss, nil
+}
+
+func (b *builtUpstream) maxBody() int64 {
+	if b.MaxBody == 0 {
+		return defaultMaxBody
+	}
+	return b.MaxBody
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"sync"
@@ -17,52 +18,93 @@ type Suspension struct {
 	Target string `json:"target"`
 	Reason string `json:"reason"`
 	By     string `json:"by"`
-	// What the target was when it was suspended. The same thing under a new ID stays suspended.
+	// Forms are all names and shapes the target has had since it was stopped.
+	Forms   []Form     `json:"forms"`
+	At      time.Time  `json:"at"`
+	Expires *time.Time `json:"expires,omitempty"`
+}
+
+// Form is one name of a stopped thing and what it was: an origin, callers, or a grant's operation.
+type Form struct {
+	Name       string     `json:"name"`
 	Place      string     `json:"place,omitempty"`
 	Identities []Identity `json:"identities,omitempty"`
 	Method     string     `json:"method,omitempty"`
 	Path       string     `json:"path,omitempty"`
-	At         time.Time  `json:"at"`
-	Expires    *time.Time `json:"expires,omitempty"`
 }
 
-// Describe remembers what the target is in this spec.
-func (s *Suspension) Describe(spec *Spec) {
-	switch s.Kind {
+func (s *Spec) forms(kind string) (out []Form) {
+	switch kind {
 	case "upstream":
-		if u := spec.Upstreams[s.Target]; u != nil {
-			s.Place = u.Origin
+		for name, u := range s.Upstreams {
+			out = append(out, Form{Name: name, Place: u.Origin})
 		}
 	case "principal":
-		if p := spec.Principals[s.Target]; p != nil {
-			s.Identities = p.Identities
+		for name, p := range s.Principals {
+			out = append(out, Form{Name: name, Identities: p.Identities})
 		}
 	case "grant":
-		if g := spec.Grants[s.Target]; g != nil {
-			s.Place, s.Identities, s.Method, s.Path = spec.Upstreams[g.Upstream].Origin, spec.Principals[g.Principal].Identities, g.Method, g.Path
+		for name, g := range s.Grants {
+			out = append(out, Form{name, s.Upstreams[g.Upstream].Origin, s.Principals[g.Principal].Identities, g.Method, g.Path})
 		}
 	}
+	return out
 }
 
-func (s *Suspension) covers(d *Decision) bool {
-	if s.Expires != nil && time.Now().After(*s.Expires) {
-		return false
+func (d *Decision) form(kind string) Form {
+	switch kind {
+	case "upstream":
+		return Form{Name: d.Upstream, Place: d.origin}
+	case "principal":
+		return Form{Name: d.Principal, Identities: d.identities}
 	}
-	here := s.Place != "" && s.Place == d.origin
-	// By the subject alone: a trust is only a name in the spec and can be renamed too.
-	caller := slices.ContainsFunc(s.Identities, func(i Identity) bool {
-		return slices.ContainsFunc(d.identities, func(j Identity) bool { return i.Subject == j.Subject })
+	return Form{d.Grant, d.origin, d.identities, d.Method, d.pattern}
+}
+
+// Follow adds what the target is called and what it is in this spec. Without that, one edit could change the name and
+// a later one the rest, and the stop would lose its target. It says whether the spec knows the target.
+func (s *Suspension) Follow(spec *Spec) (known bool) {
+	if len(s.Forms) == 0 {
+		s.Forms = []Form{{Name: s.Target}}
+	}
+	forms := spec.forms(s.Kind)
+	for grew := true; grew; {
+		grew = false
+		for _, f := range forms {
+			if !s.matches(f) {
+				continue
+			}
+			known = true
+			if !slices.ContainsFunc(s.Forms, func(have Form) bool { return reflect.DeepEqual(have, f) }) {
+				s.Forms, grew = append(slices.Clip(s.Forms), f), true
+			}
+		}
+	}
+	return known
+}
+
+func (s *Suspension) matches(f Form) bool {
+	return slices.ContainsFunc(s.Forms, func(have Form) bool {
+		if f.Name != "" && have.Name == f.Name {
+			return true
+		}
+		place := have.Place != "" && have.Place == f.Place
+		// By the subject alone: a trust is only a name in the spec and can be renamed too.
+		caller := slices.ContainsFunc(have.Identities, func(i Identity) bool {
+			return slices.ContainsFunc(f.Identities, func(j Identity) bool { return i.Subject == j.Subject })
+		})
+		switch s.Kind {
+		case "upstream":
+			return place
+		case "principal":
+			return caller
+		}
+		return place && caller && have.Method == f.Method && samePattern(have.Path, f.Path)
 	})
-	switch s.Kind {
-	case "upstream":
-		return s.Target == d.Upstream || here
-	case "principal":
-		return s.Target == d.Principal || caller
-	case "grant":
-		return s.Target == d.Grant || here && caller && s.Method == d.Method && samePattern(s.Path, d.pattern)
-	}
-	return true
 }
+
+// Expired says whether the stop has lifted itself.
+func (s *Suspension) Expired() bool { return s.Expires != nil && time.Now().After(*s.Expires) }
 
 // samePattern compares two paths of grants whatever their parameters are called.
 func samePattern(a, b string) bool {
@@ -76,16 +118,40 @@ type brake struct {
 	mu      sync.Mutex
 	list    []Suspension
 	stopped bool
-	calls   map[*Decision]context.CancelCauseFunc
+	calls   map[*running]bool
 }
 
-func newBrake() *brake { return &brake{calls: map[*Decision]context.CancelCauseFunc{}} }
+// running is a call from its first byte to its last. The decision is there once the call is allowed.
+type running struct {
+	decision *Decision
+	cancel   context.CancelCauseFunc
+	// quiet is closed when the call has nothing more to write to the vendor.
+	quiet chan struct{}
+	hush  func()
+}
 
-func (b *brake) set(list []Suspension) {
+func newBrake() *brake { return &brake{calls: map[*running]bool{}} }
+
+// cutTimeout bounds how long a stop waits for the calls it cut.
+const cutTimeout = 2 * time.Second
+
+// set puts the stops in force and waits until no call they cut can write to a vendor: a cancelled one may still be
+// about to. It returns how many it did not wait for. A caller that is slow to take the end of its answer does not count.
+func (b *brake) set(list []Suspension) (left int) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.list = slices.Clone(list)
-	b.cut()
+	cut := b.cut()
+	b.mu.Unlock()
+	limit, cancel := context.WithTimeout(context.Background(), cutTimeout)
+	defer cancel()
+	for _, c := range cut {
+		select {
+		case <-c.quiet:
+		case <-limit.Done():
+			left++
+		}
+	}
+	return left
 }
 
 // stop is for the end of the process: whatever still runs ends with an outcome instead of a broken connection.
@@ -96,19 +162,21 @@ func (b *brake) stop() {
 	b.cut()
 }
 
-func (b *brake) cut() {
-	for d, cancel := range b.calls {
-		if f := b.covering(d); f != nil {
-			cancel(f)
+func (b *brake) cut() (out []*running) {
+	for c := range b.calls {
+		if f := b.covering(c.decision); f != nil {
+			c.cancel(f)
+			out = append(out, c)
 		}
 	}
+	return out
 }
 
 func (b *brake) covering(d *Decision) *Failure {
 	if b.stopped {
-		return RefuseStatus("stopping", http.StatusServiceUnavailable)
+		return &Failure{Result: NotSent, Reason: "stopping", Status: http.StatusServiceUnavailable}
 	}
-	if slices.ContainsFunc(b.list, func(s Suspension) bool { return s.covers(d) }) {
+	if d != nil && slices.ContainsFunc(b.list, func(s Suspension) bool { return !s.Expired() && s.matches(d.form(s.Kind)) }) {
 		return Refuse("suspended")
 	}
 	return nil
@@ -120,21 +188,35 @@ func (b *brake) check(d *Decision) *Failure {
 	return b.covering(d)
 }
 
-// track registers a call. The caller checks after it: a suspension made in between is seen by one or the other.
-func (b *brake) track(ctx context.Context, d *Decision) (context.Context, func()) {
+// enter registers a call before anything about it is known, so the end of the process reaches it in any phase.
+func (b *brake) enter(ctx context.Context) (context.Context, *running, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
+	quiet := make(chan struct{})
+	c := &running{cancel: cancel, quiet: quiet, hush: sync.OnceFunc(func() { close(quiet) })}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.calls[d] = cancel
-	return ctx, func() {
+	b.calls[c] = true
+	if b.stopped {
+		b.cut()
+	}
+	return ctx, c, func() {
 		b.mu.Lock()
-		delete(b.calls, d)
+		delete(b.calls, c)
 		b.mu.Unlock()
 		cancel(nil)
+		c.hush()
 	}
 }
 
-// CutReason says why a call's context ended: an operator's stop, or the caller who went away.
+// decide gives a registered call its decision and judges it in one step, so no stop can fall between the two.
+func (b *brake) decide(c *running, d *Decision) *Failure {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.decision = d
+	return b.covering(d)
+}
+
+// CutReason says why a call's context ended: an operator's stop, a time limit, or the caller who went away.
 func CutReason(ctx context.Context) string {
 	var f *Failure
 	if errors.As(context.Cause(ctx), &f) {
@@ -143,5 +225,17 @@ func CutReason(ctx context.Context) string {
 	return "caller-gone"
 }
 
-// SetSuspensions replaces the operators' decisions and cuts the running calls they cover.
-func (a *App) SetSuspensions(list []Suspension) { a.brake.set(list) }
+// SetSuspensions replaces the operators' decisions and ends the running calls they cover. It returns how many of
+// those may still write to their vendor.
+func (a *App) SetSuspensions(list []Suspension) int { return a.brake.set(list) }
+
+// onEnd runs f when ctx ends. After the returned function f does not run and is not running.
+func onEnd(ctx context.Context, f func()) (release func()) {
+	ran := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(ran); f() })
+	return sync.OnceFunc(func() {
+		if !stop() {
+			<-ran
+		}
+	})
+}

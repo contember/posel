@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 func serialOf(l leaf) string {
@@ -45,6 +47,11 @@ func (p *posel) peakMemory() int {
 	}
 	p.w.t.Fatal("no VmHWM")
 	return 0
+}
+
+// reissue gives a running mock a certificate for more names.
+func (a *authority) reissue(v *vendor, names ...string) {
+	v.TLS.Certificates = []tls.Certificate{a.issue(time.Hour, names...).pair()}
 }
 
 func ok(rw http.ResponseWriter, _ *http.Request) { respond(rw, 200, `{}`) }

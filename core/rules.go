@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -30,13 +31,13 @@ type Field struct {
 	Kind  Kind
 }
 
-// Rule limits one value. An empty rule accepts any value and only says that the field may be present.
+// Rule limits one value. A limit that is there but empty is an error, never "no limit". An empty rule accepts any value and only says that the field may be present.
 type Rule struct {
 	In        []json.RawMessage `json:"in,omitempty"`
-	Pattern   string            `json:"pattern,omitempty"`
+	Pattern   *string           `json:"pattern,omitempty"`
 	Min       *json.Number      `json:"min,omitempty"`
 	Max       *json.Number      `json:"max,omitempty"`
-	MaxLength int               `json:"maxLength,omitempty"`
+	MaxLength *int              `json:"maxLength,omitempty"`
 	Optional  bool              `json:"optional,omitempty"`
 	Repeat    bool              `json:"repeat,omitempty"`
 
@@ -49,6 +50,12 @@ var plainNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,17})(\.[0-9]{1,9})?$`)
 
 func (r *Rule) prepare() error {
 	r.in = nil
+	if r.In != nil && len(r.In) == 0 {
+		return errors.New("`in` is empty: name the values, or leave it out to allow any")
+	}
+	if r.MaxLength != nil && *r.MaxLength < 1 {
+		return errors.New("maxLength must be at least 1")
+	}
 	for _, raw := range r.In {
 		f, err := scalar(raw)
 		if err != nil {
@@ -56,8 +63,8 @@ func (r *Rule) prepare() error {
 		}
 		r.in = append(r.in, f)
 	}
-	if r.Pattern != "" {
-		p, err := regexp.Compile(`\A(?:` + r.Pattern + `)\z`)
+	if r.Pattern != nil {
+		p, err := regexp.Compile(`\A(?:` + *r.Pattern + `)\z`)
 		if err != nil {
 			return fmt.Errorf("pattern: %w", err)
 		}
@@ -114,7 +121,7 @@ func (r *Rule) allows(f Field) bool {
 	if r.pattern != nil && (f.Kind == Empty || !r.pattern.MatchString(f.Value)) {
 		return false
 	}
-	if r.MaxLength > 0 && utf8.RuneCountInString(f.Value) > r.MaxLength {
+	if r.MaxLength != nil && utf8.RuneCountInString(f.Value) > *r.MaxLength {
 		return false
 	}
 	if r.min == nil && r.max == nil {
@@ -135,8 +142,7 @@ type Rules map[string]*Rule
 func (rs Rules) prepare() error {
 	for name, r := range rs {
 		if r == nil {
-			r = &Rule{}
-			rs[name] = r
+			return fmt.Errorf("%s: write {} to allow any value", name)
 		}
 		if err := r.prepare(); err != nil {
 			return fmt.Errorf("%s: %w", name, err)

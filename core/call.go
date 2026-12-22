@@ -26,6 +26,7 @@ type Decision struct {
 	sentAt     time.Time
 	answerMs   int64
 	masked     bool
+	broken     string // why an answer that had begun was not finished
 }
 
 // Call is an allowed request on its way out. Auth modules add credentials to it; after the last of them nothing

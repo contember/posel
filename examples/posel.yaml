@@ -4,6 +4,8 @@ kind: Bootstrap
 listen: 127.0.0.1:8443
 tls: {certificate: "file://server#certificate", key: "file://server#key"}
 gracePeriod: 20s
+# How long a caller may take to send a request or to accept a part of the answer.
+callerTimeout: 30s
 providers:
   # A directory with one file per secret. `aws_secrets_manager` with a `region` reads from AWS.
   file: {module: file, root: /run/secrets/posel}

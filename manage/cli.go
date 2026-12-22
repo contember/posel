@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,11 +168,23 @@ func AddCommands(root *cobra.Command) {
 		_ = cmd.MarkFlagRequired("if-revision")
 	}, cobra.NoArgs)
 
-	add("spec", "Prints the active spec", show("/v1/spec"), nil, cobra.NoArgs)
+	add("spec", "Prints the stored spec and whether it runs", show("/v1/spec"), nil, cobra.NoArgs)
 	add("status", "Prints revisions, modules, and secrets' freshness", show("/v1/status"), nil, cobra.NoArgs)
-	add("revisions", "Lists the revisions", show("/v1/revisions"), nil, cobra.NoArgs)
 	add("suspensions", "Lists the suspensions", show("/v1/suspensions"), nil, cobra.NoArgs)
-	add("audit", "Prints the audit", show("/v1/audit"), nil, cobra.NoArgs)
+	var before uint64
+	var limit int
+	for name, short := range map[string]string{"revisions": "Lists the revisions, the newest first", "audit": "Prints the audit, the newest first"} {
+		add(name, short, func([]string) error {
+			q := url.Values{"limit": {strconv.Itoa(limit)}}
+			if before > 0 {
+				q.Set("before", strconv.FormatUint(before, 10))
+			}
+			return show("/v1/" + name + "?" + q.Encode())(nil)
+		}, func(cmd *cobra.Command) {
+			cmd.Flags().Uint64Var(&before, "before", 0, "only items before this number")
+			cmd.Flags().IntVar(&limit, "limit", defaultPage, "how many items")
+		}, cobra.NoArgs)
+	}
 
 	var upstream, principal, grant, reason string
 	var duration time.Duration
@@ -187,15 +200,12 @@ func AddCommands(root *cobra.Command) {
 		if named != 1 {
 			return errors.New("name one of --upstream, --principal and --grant")
 		}
-		var out struct {
-			ID string `json:"id"`
-		}
-		var raw json.RawMessage
-		if err := c.do(http.MethodPost, "/v1/suspensions", q, &raw); err != nil {
+		var out suspended
+		if err := c.do(http.MethodPost, "/v1/suspensions", q, &out); err != nil {
 			return err
 		}
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return err
+		if out.Warning != "" {
+			fmt.Fprintln(os.Stderr, "warning:", out.Warning)
 		}
 		fmt.Println(out.ID)
 		return nil
@@ -212,11 +222,17 @@ func AddCommands(root *cobra.Command) {
 		return c.do(http.MethodDelete, "/v1/suspensions/"+url.PathEscape(args[0]), nil, &out)
 	}, nil, cobra.ExactArgs(1))
 	add("refresh <upstream>", "Re-reads the secrets of an upstream now", func(args []string) error {
-		var out json.RawMessage
+		var out refreshed
 		if err := c.do(http.MethodPost, "/v1/refresh", refreshRequest{args[0]}, &out); err != nil {
 			return err
 		}
-		return printJSON(out)
+		for _, source := range core.SortedKeys(out.Secrets) {
+			fmt.Printf("%s: %s\n", source, out.Secrets[source])
+		}
+		if !out.OK {
+			return errors.New("not every secret could be read")
+		}
+		return nil
 	}, nil, cobra.ExactArgs(1))
 
 	var q ExplainRequest

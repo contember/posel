@@ -32,18 +32,40 @@ type Provisioner interface{ Provision(*Context) error }
 // Cleaner is a module that holds something to release. It is called also after its own failed Provision.
 type Cleaner interface{ Cleanup() }
 
-// Context owns the modules loaded in it.
+// Context owns the modules loaded in it and the secrets they use.
 type Context struct {
-	App    *App
-	Log    *slog.Logger
-	loaded []Cleaner
+	App *App
+	Log *slog.Logger
+	// checking is for a spec that will not run: its references are checked and no secret is read.
+	checking bool
+	loaded   []Cleaner
+	secrets  []*Secret
+}
+
+// Secret takes a module's hold on a secret. The context releases it.
+func (c *Context) Secret(reference string) (*Secret, error) {
+	var s *Secret
+	ref, _, err := c.App.Secrets.resolve(reference)
+	if err == nil && c.checking {
+		s = &Secret{Ref: ref}
+	} else if err == nil {
+		s, err = c.App.Secrets.Open(reference)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.secrets = append(c.secrets, s)
+	return s, nil
 }
 
 func (c *Context) close() {
 	for _, m := range c.loaded {
 		m.Cleanup()
 	}
-	c.loaded = nil
+	for _, s := range c.secrets {
+		s.Close()
+	}
+	c.loaded, c.secrets = nil, nil
 }
 
 // load makes a module of a kind from `{module: name, …}`. Unknown modules and fields are errors.

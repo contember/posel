@@ -17,14 +17,8 @@ type Bearer struct {
 }
 
 func (b *Bearer) Provision(ctx *core.Context) (err error) {
-	b.secret, err = ctx.App.Secrets.Open(b.Token)
+	b.secret, err = ctx.Secret(b.Token)
 	return err
-}
-
-func (b *Bearer) Cleanup() {
-	if b.secret != nil {
-		b.secret.Close()
-	}
 }
 
 func (b *Bearer) Owns() []string { return []string{"Authorization"} }
@@ -41,5 +35,4 @@ func (b *Bearer) Apply(ctx context.Context, call *core.Call) error {
 var (
 	_ core.Auth        = (*Bearer)(nil)
 	_ core.Provisioner = (*Bearer)(nil)
-	_ core.Cleaner     = (*Bearer)(nil)
 )
