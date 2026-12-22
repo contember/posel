@@ -11,8 +11,16 @@ import (
 	"github.com/contember/posel/core"
 )
 
-// Store is the one way to the state. Each method is one transaction, so another store has to offer no more than a
-// conditional write over a few records. A change and its audit record are never apart.
+// Store is the one way to the state. Each method is one transaction. A change and its audit record are never apart.
+//
+// It has one Posel as its user. That one makes its changes one at a time and learns of them because it made them. A
+// store that several share must also:
+//   - tell each instance of the others' suspensions and revisions, and confirm a stop only when all of them hold it;
+//   - refuse a Put and a Suspend that were derived from suspensions or a spec that have changed since;
+//   - refuse a Reserve judged by a spec that is no longer active, as its max may be lower now;
+//   - do with clocks that differ, in Day, in the end of a suspension and in Until;
+//   - fit a spec of up to 4 MiB, all changed suspensions and the audit record into one transaction;
+//   - list a day's reservations without reading all that ever were.
 type Store interface {
 	core.Ledger
 
@@ -34,9 +42,10 @@ type Store interface {
 
 	// Limits lists a day's reservations and totals.
 	Limits(ctx context.Context, day string) (*Limits, error)
-	// Release takes a reservation out of its day's total on a person's word. Its operation still cannot go out again. It
-	// returns ErrNotFound when the reservation is not held.
-	Release(ctx context.Context, id, by, reason string) error
+	// Release takes a reservation out of its day's total on a person's word about that one attempt. Its operation still
+	// cannot go out again. It returns ErrNotFound or why this attempt has nothing to release: ErrOtherAttempt, ErrDone,
+	// ErrRunning.
+	Release(ctx context.Context, id, attempt, by, reason string) error
 
 	Audit(ctx context.Context, r AuditRecord) error
 	AuditLog(ctx context.Context, p Page) ([]AuditRecord, error)
@@ -51,6 +60,10 @@ type Page struct {
 var (
 	ErrConflict = errors.New("another revision is active")
 	ErrNotFound = errors.New("not found")
+
+	ErrOtherAttempt = errors.New("this attempt no longer holds the reservation")
+	ErrDone         = errors.New("the vendor confirmed that it carried the operation out")
+	ErrRunning      = errors.New("the call may still be running")
 )
 
 // Revision is one applied spec. A rollback is a new one with the old content.
@@ -71,6 +84,9 @@ func ActionOf(rollbackOf int) string {
 	return "apply"
 }
 
+// ReleaseTarget names one attempt at an operation in the audit.
+func ReleaseTarget(id, attempt string) string { return "reservation/" + id + "/" + attempt }
+
 // AuditRecord says who asked for what and how it ended.
 type AuditRecord struct {
 	Seq      uint64    `json:"seq"`
@@ -89,10 +105,25 @@ type Limits struct {
 	Reservations []Reservation    `json:"reservations"`
 }
 
-// Reservation is held until it is returned by its call or released by a person.
+// Reservation is held until its call is proven not to have happened or a person releases it.
 type Reservation struct {
 	core.Reservation
-	Held       bool   `json:"held"`
-	ReleasedBy string `json:"releasedBy,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	Held bool `json:"held"`
+	// Outcome is empty while the call runs, and stays so when its instance died.
+	Outcome    core.Outcome `json:"outcome,omitempty"`
+	ReleasedBy string       `json:"releasedBy,omitempty"`
+	Reason     string       `json:"reason,omitempty"`
+}
+
+// releasable says why a person cannot release this attempt, nil when they can.
+func (r *Reservation) releasable(attempt string, now time.Time) error {
+	switch {
+	case !r.Held || r.Attempt != attempt:
+		return ErrOtherAttempt
+	case r.Outcome == core.Done:
+		return ErrDone
+	case r.Outcome == "" && now.Before(r.Until):
+		return ErrRunning
+	}
+	return nil
 }

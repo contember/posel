@@ -221,6 +221,7 @@ func TestGPWebpay(t *testing.T) {
 		"over the limit":          refundXML(id, "100001"),
 		"zero":                    refundXML(id, "0"),
 		"negative":                refundXML(id, "-5"),
+		"fraction":                refundXML(id, "1.5"),
 		"other merchant's refund": strings.Replace(refundXML(id, "1"), "MERCHANT-A", "MERCHANT-B", 1),
 		"unknown operation":       strings.ReplaceAll(refundXML(id, "1"), "processRefund", "processCapture"),
 		"two amounts":             strings.Replace(refundXML(id, "1"), "</v1:refundRequest>", "<type:amount>999999</type:amount></v1:refundRequest>", 1),
@@ -228,6 +229,8 @@ func TestGPWebpay(t *testing.T) {
 		"separator in a value":    strings.Replace(refundXML(id, "1"), ">1449155676896<", ">1449155676896|999999<", 1),
 		"own signature":           strings.Replace(refundXML(id, "1"), "</v1:refundRequest>", "<type:signature>AAAA</type:signature></v1:refundRequest>", 1),
 		"doctype":                 strings.Replace(refundXML(id, "&a;"), "<soapenv:Envelope", `<!DOCTYPE x [<!ENTITY a "9">]><soapenv:Envelope`, 1),
+		"text between fields":     strings.Replace(refundXML(id, "1"), "<type:amount>", "999<type:amount>", 1),
+		"attribute named xmlns":   strings.Replace(refundXML(id, "1"), "<type:amount>", `<type:amount xmlns:q="urn:q" q:xmlns="urn:x">`, 1),
 		"second operation":        strings.Replace(refundXML(id, "1"), "</soapenv:Body>", "<v1:processRefund/></soapenv:Body>", 1),
 		"field elsewhere":         strings.Replace(refundXML(id, "1"), "<type:amount>1</type:amount>", "<type:x><type:amount>1</type:amount></type:x>", 1),
 	} {
@@ -258,7 +261,8 @@ const (
 `
 )
 
-// gateway answers as the test wants it: "ok", "refused", "failed" (a fault that proves nothing), "silent" or "closed".
+// gateway answers as the test wants it: "ok", "silent", "closed", "fault" with a primary and a secondary code, or a
+// success that must not be believed: "other-key", "unknown-field" and "separator".
 func (w *world) gateway() (*vendor, *atomic.Value) {
 	merchant, gateway := rsaKey(), rsaKey()
 	passphrase := unique("passphrase")
@@ -269,26 +273,33 @@ func (w *world) gateway() (*vendor, *atomic.Value) {
 	return w.vendor(cardHost, func(rw http.ResponseWriter, r *http.Request) {
 		q := readSigned(string(must(io.ReadAll(r.Body))))
 		message := q.Values["messageId"]
-		fault := func(code string) {
+		fault := func(code, secondary string) {
 			rw.WriteHeader(500)
-			fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>x</faultstring><detail><o:serviceException %s><t:messageId>%s</t:messageId><t:primaryReturnCode>%s</t:primaryReturnCode><t:secondaryReturnCode>0</t:secondaryReturnCode><t:signature>%s</t:signature></o:serviceException></detail></s:Fault></s:Body></s:Envelope>`,
-				ns, message, code, signSHA1(gateway, message, code, "0"))
+			fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>x</faultstring><detail><o:serviceException %s><t:messageId>%s</t:messageId><t:primaryReturnCode>%s</t:primaryReturnCode><t:secondaryReturnCode>%s</t:secondaryReturnCode><t:signature>%s</t:signature></o:serviceException></detail></s:Fault></s:Body></s:Envelope>`,
+				ns, message, code, secondary, signSHA1(gateway, message, code, secondary))
 		}
 		rw.Header().Set("Content-Type", "text/xml")
-		switch how.Load() {
-		case "refused":
-			fault("20")
-		case "failed":
-			fault("1000")
+		signer, state, extra := gateway, "11", ""
+		way := strings.Fields(how.Load().(string))
+		switch way[0] {
+		case "fault":
+			fault(way[1], way[2])
+			return
 		case "silent":
 			<-r.Context().Done()
+			return
 		case "closed":
 			panic(http.ErrAbortHandler)
-		default:
-			record := map[string]string{"processRefund": "refundRequestResponse", "getPaymentDetail": "paymentDetailResponse"}[q.Operation]
-			fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><o:%sResponse %s><o:%s><t:messageId>%s</t:messageId><t:state>11</t:state><t:signature>%s</t:signature></o:%s></o:%sResponse></s:Body></s:Envelope>`,
-				q.Operation, ns, record, message, signSHA1(gateway, message, "11"), record, q.Operation)
+		case "other-key":
+			signer = merchant
+		case "unknown-field":
+			extra = "<t:note>x</t:note>"
+		case "separator":
+			state = "11|REFUNDED"
 		}
+		record := map[string]string{"processRefund": "refundRequestResponse", "getPaymentDetail": "paymentDetailResponse"}[q.Operation]
+		fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><o:%sResponse %s><o:%s><t:messageId>%s</t:messageId><t:state>%s</t:state>%s<t:signature>%s</t:signature></o:%s></o:%sResponse></s:Body></s:Envelope>`,
+			q.Operation, ns, record, message, state, extra, signSHA1(signer, message, state), record, q.Operation)
 	}), how
 }
 
@@ -305,11 +316,21 @@ func lookupXML(id string) string {
 type dayLimits struct {
 	Totals       map[string]int64
 	Reservations []struct {
-		ID, Day, ReleasedBy string
-		Amount              int64
-		Held                bool
-		About               map[string]string
+		ID, Attempt, Day, Outcome, ReleasedBy string
+		Amount                                int64
+		Held                                  bool
+		About                                 map[string]string
 	}
+}
+
+// find returns the reservation of a message with its attempt, as an operator would copy them.
+func (l dayLimits) find(message string) (id, attempt, outcome string) {
+	for _, r := range l.Reservations {
+		if r.About["messageId"] == message {
+			return r.ID, r.Attempt, r.Outcome
+		}
+	}
+	return "", "", ""
 }
 
 func (p *posel) limits() (l dayLimits) {
@@ -352,10 +373,10 @@ func TestDailyLimit(t *testing.T) {
 	refund(1, "1").want(t, 409, "maybe-sent", "already-sent")
 	expect("the same refund again", 300, 0)
 
-	how.Store("refused")
+	how.Store("fault 20 0")
 	refund(2, "300").want(t, 500, "answered", "")
 	expect("a signed refusal", 300, 1)
-	how.Store("failed")
+	how.Store("fault 1000 0")
 	refund(3, "100").want(t, 500, "answered", "")
 	expect("a fault that proves nothing", 400, 1)
 	how.Store("closed")
@@ -385,21 +406,127 @@ func TestDailyLimit(t *testing.T) {
 	expect("after a restart", 1000, 0)
 
 	// An operator who saw at the vendor that the refund did not happen frees its amount.
-	id := ""
-	for _, r := range p.limits().Reservations {
-		if r.About["messageId"] == message(4) {
-			id = r.ID
-		}
-	}
-	p.fails("403", "viewer", "release", id, "--reason", "x")
-	p.ok("operator", "release", id, "--reason", "not at the vendor")
-	p.fails("404", "operator", "release", id, "--reason", "again")
+	id, attempt, _ := p.limits().find(message(4))
+	p.fails("403", "viewer", "release", id, attempt, "--reason", "x")
+	p.fails("409", "operator", "release", id, "another", "--reason", "x")
+	p.fails("404", "operator", "release", "nothing", attempt, "--reason", "x")
+	p.ok("operator", "release", id, attempt, "--reason", "not at the vendor")
+	p.fails("409", "operator", "release", id, attempt, "--reason", "again")
 	refund(4, "100").want(t, 409, "maybe-sent", "already-sent")
 	refund(6, "100").want(t, 200, "answered", "")
 	expect("after a release", 1000, 1)
-	if audit := p.ok("auditor", "audit"); !strings.Contains(audit, "not at the vendor") || !strings.Contains(audit, "reservation/"+id) {
-		t.Fatal(audit)
+	audit := p.ok("auditor", "audit")
+	for _, want := range []string{"not at the vendor", "reservation/" + id + "/" + attempt, `"conflict"`, `"unknown"`} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("%s is not in the audit: %s", want, audit)
+		}
 	}
+}
+
+// Only a refusal the gateway signed gives the amount back and is called one. Everything else stays in the total.
+func TestWhatFreesTheAmount(t *testing.T) {
+	w := newWorld(t)
+	_, how := w.gateway()
+	p := w.controller(options{})
+	p.apply(strings.Replace(w.cardSpec(daily), "origin: https://cards.example.com\n", "origin: https://cards.example.com\n    answerTimeout: 3s\n", 1), 0)
+	n, total := 0, int64(0)
+	try := func(way string, status int, result, reason, outcome string) answer {
+		t.Helper()
+		n++
+		how.Store(way)
+		a := p.soap(refundXML(message(n), "10")).want(t, status, result, reason)
+		if outcome != "not-done" {
+			total += 10
+		}
+		if _, _, got := p.limits().find(message(n)); got != outcome || p.total() != total {
+			t.Errorf("%s: outcome %q and total %d, want %q and %d", way, got, p.total(), outcome, total)
+		}
+		return a
+	}
+	for _, code := range []string{"1", "2", "3", "4", "5", "6", "7", "11", "15", "18", "20", "25", "31"} {
+		if a := try("fault "+code+" 0", 500, "answered", "", "not-done"); !strings.Contains(a.body, "<faultstring>refused by the gateway<") {
+			t.Errorf("%s: %s", code, a)
+		}
+	}
+	for _, code := range []string{"80 0", "1000 0", "26 0", "250 0", "8 0", "200 0", "20 x"} {
+		a := try("fault "+code, 500, "answered", "", "unknown")
+		if strings.Contains(a.body, "refused") || !strings.Contains(a.body, "<type:primaryReturnCode>"+strings.Fields(code)[0]+"<") {
+			t.Errorf("%s: %s", code, a)
+		}
+	}
+	for _, way := range []string{"other-key", "unknown-field", "separator"} {
+		try(way, 504, "maybe-sent", "answer-unverified", "unknown")
+	}
+	try("closed", 504, "maybe-sent", "connection", "unknown")
+	try("silent", 504, "maybe-sent", "timeout", "unknown")
+	try("ok", 200, "answered", "", "done")
+}
+
+// An operator releases what they looked up: not a refund that succeeded, that still runs, or that came later.
+func TestReleaseOfOneAttempt(t *testing.T) {
+	w := newWorld(t)
+	v, how := w.gateway()
+	p := w.controller(options{})
+	p.apply(w.cardSpec(daily), 0)
+	how.Store("fault 1000 0")
+	p.soap(refundXML(message(1), "100")).want(t, 500, "answered", "")
+	how.Store("fault 20 0")
+	p.soap(refundXML(message(2), "900")).want(t, 500, "answered", "")
+	id, first, _ := p.limits().find(message(2))
+	how.Store("ok")
+	p.soap(refundXML(message(2), "900")).want(t, 200, "answered", "")
+	_, second, _ := p.limits().find(message(2))
+	p.fails("no longer holds", "operator", "release", id, first, "--reason", "it was refused")
+	p.fails("confirmed", "operator", "release", id, second, "--reason", "x")
+
+	id, attempt, _ := p.limits().find(message(1))
+	p.ok("operator", "release", id, attempt, "--reason", "not at the vendor")
+	how.Store("silent")
+	running := make(chan answer, 1)
+	go func() { running <- p.soap(refundXML(message(3), "100")) }()
+	eventually(t, "the refund is at the gateway", func() bool { return len(v.requests()) == 4 })
+	id, attempt, _ = p.limits().find(message(3))
+	p.fails("may still be running", "operator", "release", id, attempt, "--reason", "x")
+	p.ok("operator", "pause", "--grant", "refund", "--reason", "incident")
+	(<-running).want(t, 504, "maybe-sent", "suspended")
+	if p.total() != 1000 {
+		t.Errorf("total %d", p.total())
+	}
+	p.ok("operator", "release", id, attempt, "--reason", "not at the vendor")
+}
+
+// Without the gateway's certificate no answer could be believed, so nothing goes out. During a change both are good.
+func TestGatewayCertificate(t *testing.T) {
+	w := newWorld(t)
+	merchant, before, after := rsaKey(), rsaKey(), rsaKey()
+	key := func(certificate string) {
+		w.bundle("cards", map[string]string{"key": pkcs8PEM(merchant), "keyB": pkcs8PEM(merchant), "passphrase": unique("passphrase"), "certificate": certificate})
+	}
+	key("nonsense")
+	signer := &atomic.Pointer[rsa.PrivateKey]{}
+	v := w.vendor(cardHost, func(rw http.ResponseWriter, r *http.Request) {
+		id := readSigned(string(must(io.ReadAll(r.Body)))).Values["messageId"]
+		rw.Header().Set("Content-Type", "text/xml")
+		fmt.Fprint(rw, envelope("processRefundResponse", "refundRequestResponse", fieldsXML("messageId", id, "state", "11", "signature", signSHA1(signer.Load(), id, "11"))))
+	})
+	p := w.controller(options{})
+	p.apply(strings.Replace(w.cardSpec(daily), `passphrase: "file://cards#passphrase"`, "", 1), 0)
+	p.soap(refundXML(message(1), "10")).want(t, 502, "not-sent", "gateway-certificate-invalid")
+	key(selfSigned(before) + "damaged\n" + pemOf("CERTIFICATE", []byte("x")))
+	p.ok("operator", "refresh", "cards")
+	p.soap(refundXML(message(1), "10")).want(t, 502, "not-sent", "gateway-certificate-invalid")
+	v.expect(t, 0)
+	if p.total() != 0 {
+		t.Errorf("total %d", p.total())
+	}
+	key(selfSigned(before) + selfSigned(after))
+	p.ok("operator", "refresh", "cards")
+	for n, k := range []*rsa.PrivateKey{before, after} {
+		signer.Store(k)
+		p.soap(refundXML(message(n+1), "10")).want(t, 200, "answered", "")
+	}
+	signer.Store(merchant)
+	p.soap(refundXML(message(3), "10")).want(t, 504, "maybe-sent", "answer-unverified")
 }
 
 // Refunds at the same moment do not pass the limit together, and a call that never left gives its amount back.
@@ -451,6 +578,11 @@ func TestSuspensionOfOneOperation(t *testing.T) {
 	how.Store("ok")
 	p.apply(strings.Replace(w.cardSpec(daily), "  refund:", "  give-back:", 1), 1)
 	p.soap(refundXML(message(2), "100")).refused(t, "suspended")
+	// The first one may have reached the gateway, and the stop must not hide that.
+	p.soap(refundXML(message(1), "100")).want(t, 409, "maybe-sent", "already-sent")
+	p.ok("operator", "pause", "--upstream", "cards", "--reason", "incident", "--for", "1s")
+	p.soap(refundXML(message(1), "100")).want(t, 409, "maybe-sent", "already-sent")
+	eventually(t, "the second stop ends", func() bool { return p.soap(lookupXML(message(3))).status == 200 })
 	p.soap(lookupXML(message(3))).want(t, 200, "answered", "")
 	p.ok("operator", "resume", id)
 	p.soap(refundXML(message(2), "100")).want(t, 200, "answered", "")
@@ -484,5 +616,34 @@ func TestDailyLimitIsStrict(t *testing.T) {
 	o := options{name: "alone", addr: freeAddress(), spec: w.cardSpec(daily)}
 	if out, err := exec.Command(program, "check", "--config", w.bootstrap(&o)).CombinedOutput(); err == nil || !strings.Contains(string(out), "needs an instance with management") {
 		t.Errorf("%v %s", err, out)
+	}
+}
+
+// Where no module verifies the answer, only the vendor's success counts as done. No status alone gives an amount back.
+func TestOutcomeByStatus(t *testing.T) {
+	w := newWorld(t)
+	status := &atomic.Int64{}
+	w.vendor(cardHost, func(rw http.ResponseWriter, _ *http.Request) { respond(rw, int(status.Load()), `{}`) })
+	p := w.controller(options{})
+	p.apply(w.specHead()+`
+upstreams: {cards: {origin: https://cards.example.com, body: {module: json}}}
+grants:
+  refund:
+    principal: web
+    upstream: cards
+    method: POST
+    path: /refunds
+    fields: {messageId: {}, amount: {pattern: '\d+'}}
+    daily: {amount: amount, max: 1000, once: [messageId], timeZone: Europe/Prague}
+`, 0)
+	for n, c := range []struct {
+		status  int
+		outcome string
+	}{{200, "done"}, {201, "done"}, {302, "unknown"}, {400, "unknown"}, {500, "unknown"}} {
+		status.Store(int64(c.status))
+		p.post(cardHost, "/refunds", fmt.Sprintf(`{"messageId":"%s","amount":10}`, message(n))).want(t, c.status, "answered", "")
+		if _, _, got := p.limits().find(message(n)); got != c.outcome || p.total() != int64(10*(n+1)) {
+			t.Errorf("%d: %s, total %d", c.status, got, p.total())
+		}
 	}
 }

@@ -54,8 +54,14 @@ func init() {
 
 func gated(t *testing.T) *App {
 	t.Helper()
+	return shop(t, nil, `grants: {close: {principal: web, upstream: shop, method: POST, path: /close}}`)
+}
+
+// shop is an app whose vendor nobody can connect to.
+func shop(t *testing.T, ledger Ledger, grants string) *App {
+	t.Helper()
 	t.Cleanup(func() { atIdentity, atSend = nil, nil })
-	a, err := New(Config{Network: &Network{Addresses: map[string]string{"shop.example.com:443": "127.0.0.1:1"}, AllowPrivate: []string{"127.0.0.0/8"}}}, slog.New(slog.DiscardHandler))
+	a, err := New(Config{Ledger: ledger, Network: &Network{Addresses: map[string]string{"shop.example.com:443": "127.0.0.1:1"}, AllowPrivate: []string{"127.0.0.0/8"}}}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,9 +69,8 @@ func gated(t *testing.T) *App {
 apiVersion: posel/v1
 trust: {all: {module: test_anyone}}
 principals: {web: {identities: [{trust: all, subject: web}]}}
-upstreams: {shop: {origin: https://shop.example.com, auth: [{module: test_slow}]}}
-grants: {close: {principal: web, upstream: shop, method: POST, path: /close}}
-`))
+upstreams: {shop: {origin: https://shop.example.com, auth: [{module: test_slow}], body: {module: json}}}
+` + grants))
 	if err != nil {
 		t.Fatal(err)
 	}

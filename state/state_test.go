@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,46 @@ func TestFile(t *testing.T) {
 		t.Cleanup(func() { _ = s.Close() })
 		return s
 	})
+}
+
+// Damage must not open a limit anew or lift a stop. Neither may it be found only by the call that meets it.
+func TestDamagedFile(t *testing.T) {
+	key := totalKey("2026-03-01", "refunds")
+	put := func(bucket, key, raw []byte) func(*bbolt.Tx) error {
+		return func(tx *bbolt.Tx) error { return tx.Bucket(bucket).Put(key, raw) }
+	}
+	for name, damage := range map[string]func(*bbolt.Tx) error{
+		"short total":                  put(bTotals, key, []byte{1}),
+		"negative total":               put(bTotals, key, bytes.Repeat([]byte{255}, 8)),
+		"lower total":                  put(bTotals, key, number(0)),
+		"higher total":                 put(bTotals, key, number(101)),
+		"total of nothing":             put(bTotals, totalKey("2026-03-02", "refunds"), number(5)),
+		"missing total":                func(tx *bbolt.Tx) error { return tx.Bucket(bTotals).Delete(key) },
+		"unreadable reservation":       put(bHeld, []byte("a"), []byte("{")),
+		"version of suspensions":       put(bMeta, kSuspensions, []byte{1}),
+		"active revision":              put(bMeta, kActive, []byte{}),
+		"suspension of another form":   put(bSuspensions, []byte("x"), []byte(`{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","place":"https://shop.example.com","at":"2026-03-01T00:00:00Z"}`)),
+		"suspension that names nobody": put(bSuspensions, []byte("x"), []byte(`{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","at":"2026-03-01T00:00:00Z"}`)),
+	} {
+		path := filepath.Join(t.TempDir(), "state.db")
+		s, err := OpenFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100}
+		if err := errors.Join(s.Reserve(t.Context(), r, 100, 0), s.db.Update(damage), s.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if s, err = OpenFile(path); err != nil {
+			continue
+		}
+		_, _, suspensions := s.Suspensions(t.Context())
+		_, active := s.Active(t.Context())
+		if suspensions == nil && active == nil {
+			t.Errorf("%s: nobody noticed", name)
+		}
+		_ = s.Close()
+	}
 }
 
 // suite is what every store must hold to, whatever is behind it.
@@ -71,14 +112,14 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		later := refund("a", "3", 60)
 		later.Day = "2026-03-02"
 		is(t, "again on another day", s.Reserve(ctx, later, 200, 0), core.ErrHeld)
-		is(t, "another attempt gives back", s.Return(ctx, "a", "2"), nil)
+		is(t, "another attempt gives back", s.Settle(ctx, "a", "2", core.NotDone), nil)
 		if got := total(t, s, "2026-03-01"); got != 60 {
 			t.Errorf("a stranger returned the reservation: total %d", got)
 		}
 		for range 2 {
-			is(t, "its own attempt gives back", s.Return(ctx, "a", "1"), nil)
+			is(t, "its own attempt gives back", s.Settle(ctx, "a", "1", core.NotDone), nil)
 		}
-		is(t, "an unknown one", s.Return(ctx, "z", "1"), nil)
+		is(t, "an unknown one", s.Settle(ctx, "z", "1", core.NotDone), nil)
 		if got := total(t, s, "2026-03-01"); got != 0 {
 			t.Errorf("total %d after the return", got)
 		}
@@ -88,10 +129,10 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 	t.Run("a person's release frees the amount only", func(t *testing.T) {
 		s := open(t)
 		is(t, "reserve", s.Reserve(ctx, refund("a", "1", 60), 100, 0), nil)
-		is(t, "release", s.Release(ctx, "a", "alice", "seen at the vendor"), nil)
-		is(t, "release again", s.Release(ctx, "a", "alice", "x"), ErrNotFound)
-		is(t, "release of nothing", s.Release(ctx, "z", "alice", "x"), ErrNotFound)
-		is(t, "the late return of its call", s.Return(ctx, "a", "1"), nil)
+		is(t, "release", s.Release(ctx, "a", "1", "alice", "seen at the vendor"), nil)
+		is(t, "release again", s.Release(ctx, "a", "1", "alice", "x"), ErrOtherAttempt)
+		is(t, "release of nothing", s.Release(ctx, "z", "1", "alice", "x"), ErrNotFound)
+		is(t, "the late return of its call", s.Settle(ctx, "a", "1", core.NotDone), nil)
 		is(t, "the same operation", s.Reserve(ctx, refund("a", "2", 60), 100, 0), core.ErrHeld)
 		if got := total(t, s, "2026-03-01"); got != 0 {
 			t.Errorf("total %d", got)
@@ -105,6 +146,83 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		is(t, "audit", err, nil)
 		if len(log) != 1 || log[0].Actor != "alice" || log[0].Action != "release" || log[0].Reason != "seen at the vendor" {
 			t.Errorf("%+v", log)
+		}
+	})
+
+	t.Run("only an unknown outcome can be released", func(t *testing.T) {
+		s := open(t)
+		running := refund("a", "1", 10)
+		running.Until = time.Now().Add(time.Hour)
+		is(t, "reserve", s.Reserve(ctx, running, 100, 0), nil)
+		is(t, "release of a running one", s.Release(ctx, "a", "1", "alice", "x"), ErrRunning)
+		is(t, "it was refused", s.Settle(ctx, "a", "1", core.NotDone), nil)
+		running.Attempt = "2"
+		is(t, "again", s.Reserve(ctx, running, 100, 0), nil)
+		is(t, "unknown", s.Settle(ctx, "a", "2", core.Unknown), nil)
+		is(t, "release of the attempt before", s.Release(ctx, "a", "1", "alice", "x"), ErrOtherAttempt)
+		is(t, "release of an unknown one", s.Release(ctx, "a", "2", "alice", "x"), nil)
+
+		done := refund("b", "1", 20)
+		is(t, "reserve", s.Reserve(ctx, done, 100, 0), nil)
+		is(t, "done", s.Settle(ctx, "b", "1", core.Done), nil)
+		is(t, "release of a done one", s.Release(ctx, "b", "1", "alice", "x"), ErrDone)
+
+		// Its instance died in the middle: nobody will write down how it ended.
+		lost := refund("c", "1", 40)
+		lost.Until = time.Now().Add(-time.Second)
+		is(t, "reserve", s.Reserve(ctx, lost, 100, 0), nil)
+		if got := total(t, s, "2026-03-01"); got != 60 {
+			t.Errorf("total %d", got)
+		}
+		is(t, "release of a lost one", s.Release(ctx, "c", "1", "alice", "x"), nil)
+		if got := total(t, s, "2026-03-01"); got != 20 {
+			t.Errorf("total %d", got)
+		}
+	})
+
+	t.Run("an earlier attempt is known", func(t *testing.T) {
+		s := open(t)
+		earlier := func(when string, want bool) {
+			t.Helper()
+			if got, err := s.Earlier(ctx, "a", "9"); err != nil || got != want {
+				t.Errorf("%s: %v %v", when, got, err)
+			}
+		}
+		earlier("none", false)
+		is(t, "reserve", s.Reserve(ctx, refund("a", "1", 10), 100, 0), nil)
+		earlier("it runs", true)
+		if own, err := s.Earlier(ctx, "a", "1"); err != nil || own {
+			t.Errorf("the attempt itself: %v %v", own, err)
+		}
+		is(t, "refused", s.Settle(ctx, "a", "1", core.NotDone), nil)
+		earlier("it did not happen", false)
+		is(t, "reserve", s.Reserve(ctx, refund("a", "2", 10), 100, 0), nil)
+		is(t, "done", s.Settle(ctx, "a", "2", core.Unknown), nil)
+		earlier("unknown", true)
+		is(t, "release", s.Release(ctx, "a", "2", "alice", "x"), nil)
+		earlier("released", true)
+	})
+
+	t.Run("the same attempt again takes nothing more", func(t *testing.T) {
+		s := open(t)
+		for range 2 {
+			is(t, "reserve", s.Reserve(ctx, refund("a", "1", 60), 100, 0), nil)
+		}
+		if got := total(t, s, "2026-03-01"); got != 60 {
+			t.Errorf("total %d", got)
+		}
+	})
+
+	// More than 32 bits hold.
+	t.Run("large amounts", func(t *testing.T) {
+		s := open(t)
+		const half = int64(1) << 31
+		is(t, "first", s.Reserve(ctx, refund("a", "1", half), 2*half, 0), nil)
+		is(t, "over", s.Reserve(ctx, refund("b", "1", half+1), 2*half, 0), core.ErrOverLimit)
+		is(t, "second", s.Reserve(ctx, refund("b", "1", half), 2*half, 0), nil)
+		is(t, "refused", s.Settle(ctx, "a", "1", core.NotDone), nil)
+		if got := total(t, s, "2026-03-01"); got != half {
+			t.Errorf("total %d", got)
 		}
 	})
 

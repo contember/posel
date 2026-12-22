@@ -73,6 +73,9 @@ var faultFields = []string{"messageId", "primaryReturnCode", "secondaryReturnCod
 // signed text cannot appear inside a value.
 var plainValue = regexp.MustCompile(`^[A-Za-z0-9+/=._-]{1,256}$`)
 
+// wholeAmount: the gateway counts in minor units.
+var wholeAmount = regexp.MustCompile(`^[0-9]{1,18}$`)
+
 // Body reads the unsigned envelope.
 type Body struct{}
 
@@ -101,7 +104,7 @@ func (Body) Read(contentType string, body []byte) (*core.Document, error) {
 	doc := &core.Document{Operation: content.name.Local}
 	for _, name := range op.fields {
 		v, ok := values[name]
-		if !ok || !plainValue.MatchString(v) {
+		if !ok || !plainValue.MatchString(v) || name == "amount" && !wholeAmount.MatchString(v) {
 			return nil, errors.New("field missing or malformed")
 		}
 		delete(values, name)
@@ -117,7 +120,8 @@ func (Body) Read(contentType string, body []byte) (*core.Document, error) {
 type Signer struct {
 	// Merchants are the keys by merchant number: one gateway serves them all under one address.
 	Merchants map[string]*Merchant `json:"merchants"`
-	// Certificate is the gateway's own, which its answers are verified with.
+	// Certificate is the gateway's own, which its answers are verified with. The secret may hold the old and the new one
+	// while the gateway changes it.
 	Certificate string `json:"gatewayCertificate"`
 
 	certificate *core.Secret
@@ -186,6 +190,10 @@ func (s *Signer) Apply(ctx context.Context, call *core.Call) error {
 	if merchant == nil {
 		return core.Refuse("merchant-unknown")
 	}
+	// Without it no answer could be believed, and a refund would end as unknown.
+	if _, err := s.gatewayKeys(ctx); err != nil {
+		return err
+	}
 	key, err := merchant.privateKey(ctx)
 	if err != nil {
 		return err
@@ -217,31 +225,31 @@ var refusals = []string{"1", "2", "3", "4", "5", "6", "7", "11", "15", "18", "20
 
 // Answer passes on only what the gateway signed for this very message, written anew, so an unsigned part never looks
 // like a signed one. Anything else proves nothing about a refund, and the caller learns that the outcome is unknown.
-func (s *Signer) Answer(ctx context.Context, call *core.Call, res *http.Response, body []byte) ([]byte, bool, error) {
+func (s *Signer) Answer(ctx context.Context, call *core.Call, res *http.Response, body []byte) ([]byte, core.Outcome, error) {
 	unverified := core.FailAfterSend("answer-unverified")
-	key, err := s.gatewayKey(ctx)
+	keys, err := s.gatewayKeys(ctx)
 	if err != nil {
-		return nil, false, unverified
+		return nil, core.Unknown, unverified
 	}
 	content, err := soapBody(body, true)
 	if err != nil {
-		return nil, false, unverified
+		return nil, core.Unknown, unverified
 	}
 	name := call.Document.Operation
 	op := operations[name]
 	record, signed := signedRecord(content, op, name)
 	if record == nil {
-		return nil, false, unverified
+		return nil, core.Unknown, unverified
 	}
 	// The composite part of a payment detail is outside the signature.
 	record.children = slices.DeleteFunc(record.children, func(e *element) bool { return e.name.Local == "additionalInfoResponse" })
 	values, err := record.leaves(nsField)
 	if err != nil {
-		return nil, false, unverified
+		return nil, core.Unknown, unverified
 	}
 	signature, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(values["signature"]), ""))
 	if err != nil || values["messageId"] != call.Document.Value("messageId") {
-		return nil, false, unverified
+		return nil, core.Unknown, unverified
 	}
 	var list []string
 	var leaves strings.Builder
@@ -254,7 +262,7 @@ func (s *Signer) Answer(ctx context.Context, call *core.Call, res *http.Response
 		if v, ok := values[f]; ok {
 			// The separator inside a value would shift the signed text onto other fields.
 			if strings.Contains(v, "|") {
-				return nil, false, unverified
+				return nil, core.Unknown, unverified
 			}
 			list = append(list, v)
 			leaf(f, v)
@@ -262,31 +270,47 @@ func (s *Signer) Answer(ctx context.Context, call *core.Call, res *http.Response
 	}
 	digest := sha1.Sum([]byte(strings.Join(list, "|")))
 	// A field that is neither signed nor the signature is one the specification does not know.
-	if len(values) != len(list)+1 || rsa.VerifyPKCS1v15(key, crypto.SHA1, digest[:], signature) != nil {
-		return nil, false, unverified
+	byGateway := slices.ContainsFunc(keys, func(k *rsa.PublicKey) bool { return rsa.VerifyPKCS1v15(k, crypto.SHA1, digest[:], signature) == nil })
+	if len(values) != len(list)+1 || !byGateway {
+		return nil, core.Unknown, unverified
 	}
 	leaf("signature", base64.StdEncoding.EncodeToString(signature))
 	res.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	if content.name.Local == "Fault" {
-		refused := slices.Contains(refusals, values["primaryReturnCode"]) && plainCode.MatchString(values["secondaryReturnCode"])
-		return soap(`<soapenv:Fault><faultcode>soapenv:Server</faultcode><faultstring>refused by the gateway</faultstring><detail><v1:serviceException>` +
-			leaves.String() + `</v1:serviceException></detail></soapenv:Fault>`), refused, nil
+		// Whoever reads "refused" sends the refund again, so it must be true.
+		outcome, text := core.Unknown, "fault from the gateway, see the return codes"
+		if slices.Contains(refusals, values["primaryReturnCode"]) && plainCode.MatchString(values["secondaryReturnCode"]) {
+			outcome, text = core.NotDone, "refused by the gateway"
+		}
+		return soap(`<soapenv:Fault><faultcode>soapenv:Server</faultcode><faultstring>` + text + `</faultstring><detail><v1:serviceException>` +
+			leaves.String() + `</v1:serviceException></detail></soapenv:Fault>`), outcome, nil
 	}
-	return envelope(name+"Response", op.response, leaves.String()), false, nil
+	return envelope(name+"Response", op.response, leaves.String()), core.Done, nil
 }
 
 var plainCode = regexp.MustCompile(`^[0-9]{1,5}$`)
 
-func (s *Signer) gatewayKey(ctx context.Context) (*rsa.PublicKey, error) {
+func (s *Signer) gatewayKeys(ctx context.Context) (keys []*rsa.PublicKey, err error) {
 	text, _, err := s.certificate.Get(ctx)
 	if err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode([]byte(text))
-	if block == nil {
-		return nil, errors.New("not PEM")
+	for block, rest := pem.Decode([]byte(text)); block != nil; block, rest = pem.Decode(rest) {
+		key, err := publicKey(block)
+		if err != nil {
+			return nil, core.FailBeforeSend("gateway-certificate-invalid")
+		}
+		keys = append(keys, key)
 	}
+	if len(keys) == 0 {
+		return nil, core.FailBeforeSend("gateway-certificate-invalid")
+	}
+	return keys, nil
+}
+
+func publicKey(block *pem.Block) (*rsa.PublicKey, error) {
 	var parsed any
+	var err error
 	if block.Type == "PUBLIC KEY" {
 		parsed, err = x509.ParsePKIXPublicKey(block.Bytes)
 	} else {
@@ -386,7 +410,7 @@ func parseXML(data []byte, attributes bool) (*element, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			for _, a := range t.Attr {
-				if !attributes && a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+				if !attributes && a.Name.Space != "xmlns" && a.Name != (xml.Name{Local: "xmlns"}) {
 					return nil, errors.New("unexpected attribute")
 				}
 			}
@@ -404,6 +428,9 @@ func parseXML(data []byte, attributes bool) (*element, error) {
 				return nil, errors.New("nested too deeply")
 			}
 		case xml.EndElement:
+			if e := stack[len(stack)-1]; len(e.children) > 0 && strings.TrimSpace(e.text) != "" {
+				return nil, errors.New("text between elements")
+			}
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			if len(stack) > 0 {

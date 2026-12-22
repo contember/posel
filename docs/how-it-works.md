@@ -24,6 +24,7 @@ Every answer of Posel has `X-Posel-Result`:
 `X-Posel-Reason` says why. `X-Posel-Call` identifies the call in the log. The application may send its own, 16 to 64 hexadecimal digits and hyphens. A connection that breaks without `X-Posel-Result` counts as `maybe-sent`.
 
 - An answer that breaks off begins with `answered` and its connection breaks before the end. It never looks complete.
+- A result speaks about one attempt. A `refused` or `not-sent` that follows a `maybe-sent` of the same operation does not mean that the operation did not happen. Where a grant has a daily limit, Posel knows its operations and says `already-sent` instead.
 - Switch off your HTTP client's own retries for writes. Posel sends a call once, but it cannot know that two calls are one.
 - A request that is not valid HTTP gets 400, 417, 431, 501 or 505 from the HTTP server without `X-Posel-Result`. Nothing was sent.
 - `identity-unavailable` (503) means that Posel could not read the issuer's keys. The token may be fine.
@@ -72,38 +73,52 @@ A grant can bound the sum of an amount over one day:
 daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], timeZone: Europe/Prague}
 ```
 
-`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation. `by` splits the total, for example by merchant when each has its own currency. The day starts at midnight in `timeZone`, UTC when it is absent.
+`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation. `by` splits the total, for example by merchant. They are compared as text, so `7` and `07` are two values; a `pattern` should let only one spelling through. The day starts at midnight in `timeZone`, UTC when it is absent.
+
+Store the identity of an operation before its first attempt and use the same one for every retry. A retry under a new one is a new operation: it goes out at once, and Posel cannot tell that the money was meant once.
+
+The limit is a plain number. If the body does not name the currency, Posel adds up different ones, so give each currency a merchant number or a grant of its own.
 
 The amount is reserved after the request is signed and before it is sent. One transaction checks that no suspension has changed since the call was judged, that the operation is new and that the total stays within `max`.
 
 | What happened | The amount | The same operation again |
 |---|---|---|
 | nothing was sent | returned | is sent |
-| the vendor proved that it refused | returned | is sent |
-| the vendor carried it out | stays | `maybe-sent`, `already-sent` |
+| the vendor proved that it refused | returned | is sent; a vendor that accepts an identity only once will refuse it |
+| the vendor said that it carried it out: by a status of 2xx, or by what a module verified in the answer | stays | `maybe-sent`, `already-sent` |
 | the outcome is unknown: a timeout, a cut, an answer that cannot be verified, a crash of Posel | stays | `maybe-sent`, `already-sent` |
 | an operator released it | returned | `maybe-sent`, `already-sent` |
 
-A repeated operation is not sent again, whatever its amount. It is not reported as `refused`, because an earlier attempt may have reached the vendor. Look the payment up instead.
+A repeated operation is not sent again, whatever its amount. It is not reported as `refused`, not even while a suspension stops it, because an earlier attempt may have reached the vendor. Look the payment up instead. Only a repeated call that no grant with this limit allows any more is `refused`, as Posel no longer knows what identifies it.
 
 The total belongs to the vendor's operation, not to the names in the spec. Renaming a grant or an upstream, a new revision and a restart do not start it anew. Changing `amount`, `once`, `by`, `timeZone`, the path or the origin may, and the plan says so for the fields of `daily`.
 
-An operator who has seen at the vendor that an operation did not happen takes its amount out of the total. The audit keeps who did it and why:
+`posel limits <day>` shows each reservation with its attempt and its `outcome`: `done`, `not-done` or `unknown`. It has none while the call runs. An operator who has seen at the vendor that an unknown one did not happen takes its amount out of the total. The audit keeps who did it and why:
 
 ```bash
 posel limits 2026-03-01
-posel release <reservation> --reason "not in the vendor's portal"
+posel release <id> <attempt> --reason "not in the vendor's portal"
 ```
+
+A release is refused when the vendor confirmed the operation, when its call may still be running, and when the attempt is not the one that holds the amount now.
 
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 
-When the state file cannot be written, calls with a daily limit are refused as `state-unavailable` and nothing is sent. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
+When the state file cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
+
+The state file holds the totals and the operations that were sent. Posel does not start when a total is damaged or is not the sum of its reservations. It cannot tell that a file is an old copy or a new one: with those, today's total and the sent operations since the copy are forgotten. Stop the grants with a limit before you restore one, and check the day at the vendor. A start with an empty file logs a warning.
 
 ## GP webpay
 
-`body: {module: gpwebpay}` reads an unsigned SOAP envelope of `processRefund`, `getPaymentStatus` or `getPaymentDetail` into fields that a grant judges. `auth: [{module: gpwebpay, …}]` then writes a new envelope from exactly those fields and signs it with the key of the merchant it names. The application's own XML never reaches the gateway. An envelope that already has a signature is refused.
+`body: {module: gpwebpay}` reads an unsigned SOAP envelope of `processRefund`, `getPaymentStatus` or `getPaymentDetail` into fields that a grant judges. `auth: [{module: gpwebpay, …}]` then writes a new envelope from exactly those fields and signs it with the key of the merchant it names. The application's own XML never reaches the gateway. The amount must be a whole number. An envelope that already has a signature is refused.
 
-Only an answer that the gateway signed for the same `messageId` is passed on, written anew from the signed fields and with the gateway's signature. Anything else ends as `maybe-sent`, `answer-unverified`. A signed fault with a code that means "not carried out" returns the amount to the day's total.
+Only an answer that the gateway signed for the same `messageId` is passed on, written anew from the signed fields and with the gateway's signature. Anything else ends as `maybe-sent`, `answer-unverified`. A signed fault with a code that means "not carried out" returns the amount to the day's total, and its text says "refused by the gateway". Any other signed fault, such as 1000 (technical problem) or 80 (repeated `messageId`), leaves the outcome open: the amount stays, and the application must look the payment up before it tries again.
+
+Without the gateway's certificate nothing is sent, as no answer could be verified. The gateway changes it from time to time. Put the new one into the same secret beside the old one, as a second PEM block, and remove the old one after the change.
+
+- The gateway asks for a `messageId` of its own for each operation. Make it before the first attempt, store it with the refund and reuse it.
+- A refund that the gateway refused needs a new `messageId`. In its test environment it answers 80 to the old one, and then the amount stays until an operator releases it.
+- A refund does not name its currency. The amount counts in the one the payment was made in, so a merchant number should have one currency, or limits set for the strongest.
 
 See `examples/gpwebpay.yaml`.
 
@@ -117,7 +132,8 @@ On SIGTERM Posel takes no new connections and lets running calls finish for `gra
 - Masking covers the usual spellings of a credential. A vendor that wants to give the credential away in another form can.
 - Compressed answers are refused, because a credential in one could not be masked.
 - Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
+- `min` and `max` compare numbers, so they let a fraction through. Where only whole units make sense, add `pattern: '\d+'`.
 - `Range` is not passed on. A credential the vendor echoes could be read in two halves, and neither would be masked.
 - An upstream is recognized by its origin. One apply that changes both its name and its origin leaves a suspension behind.
-- A suspended grant does not cover a new grant that allows the same call by another path. Suspend the upstream or the principal for that.
+- A suspended grant does not cover a new grant that allows the same call by another path, nor another principal's. It does cover another grant of the same principal for the same method, path and operation, such as one for another merchant. There is no stop for one operation of all principals. Suspend the upstream or the principal instead.
 - Applications are served over HTTP/1.1 and TLS 1.3 only. HTTP/1.0 is refused.

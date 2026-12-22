@@ -114,20 +114,21 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 	if f := t.app.brake.check(d); f != nil {
 		return nil, f
 	}
-	giveBack, f := t.app.reserve(ctx, d)
+	settle, f := t.app.reserve(ctx, d, t.timeout)
 	if f != nil {
 		return nil, f
 	}
-	res, refused, err := t.exchange(ctx, call, limit)
-	// Whatever is not proven keeps its place in the day's total: a cut, a timeout and an answer nobody can read.
-	if refused || err != nil && AsFailure(err).Result == NotSent {
-		giveBack()
+	res, outcome, err := t.exchange(ctx, call, limit)
+	if err != nil && AsFailure(err).Result == NotSent {
+		outcome = NotDone
 	}
+	settle(outcome)
 	return res, err
 }
 
-// exchange sends the finished call. Refused means a proof that the vendor did not carry it out.
-func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer) (_ *http.Response, refused bool, _ error) {
+// exchange sends the finished call and says what the answer proves. A cut, a timeout and an answer nobody can read
+// prove nothing.
+func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer) (_ *http.Response, outcome Outcome, _ error) {
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 
@@ -140,7 +141,7 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	}
 	out, err := http.NewRequestWithContext(ctx, call.Method, t.origin.String()+call.Target.Raw, nil)
 	if err != nil {
-		return nil, false, FailBeforeSend("internal")
+		return nil, Unknown, FailBeforeSend("internal")
 	}
 	out.Header, out.Body, out.ContentLength, out.GetBody = call.Header, body, int64(len(call.Body)), nil
 
@@ -152,7 +153,7 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	res, err := connection.RoundTrip(out)
 	call.answerMs = time.Since(call.sentAt).Milliseconds()
 	if err != nil {
-		return nil, false, classify(ctx, err, connected.Load())
+		return nil, Unknown, classify(ctx, err, connected.Load())
 	}
 	return t.answer(ctx, call, res, limit)
 }
@@ -189,10 +190,10 @@ var dropped = []string{
 // maxReadAnswer bounds an answer that a module must see whole.
 const maxReadAnswer = 1 << 20
 
-func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, limit *time.Timer) (_ *http.Response, refused bool, _ error) {
-	fail := func(reason string) (*http.Response, bool, error) {
+func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, limit *time.Timer) (_ *http.Response, outcome Outcome, _ error) {
+	fail := func(reason string) (*http.Response, Outcome, error) {
 		res.Body.Close()
-		return nil, false, FailAfterSend(reason)
+		return nil, Unknown, FailAfterSend(reason)
 	}
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return fail("unexpected-upgrade")
@@ -213,6 +214,7 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 			delete(res.Header, name)
 		}
 	}
+	outcome = Unknown
 	if t.readers != nil {
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxReadAnswer+1))
 		switch {
@@ -229,17 +231,22 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		}
 		res.Body.Close()
 		for _, reader := range t.readers {
-			var no bool
-			if body, no, err = reader.Answer(ctx, call, res, body); err != nil {
-				return nil, false, err
+			var proves Outcome
+			if body, proves, err = reader.Answer(ctx, call, res, body); err != nil {
+				return nil, Unknown, err
 			}
-			refused = refused || no
+			if proves != Unknown {
+				outcome = proves
+			}
 		}
 		res.Body, res.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		res.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	} else {
 		if !limit.Stop() {
 			return fail("timeout")
+		}
+		if res.StatusCode/100 == 2 {
+			outcome = Done
 		}
 		res.Body = &patient{res.Body, limit, t.timeout}
 	}
@@ -254,7 +261,7 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		}
 	}
 	res.Body = newMaskReader(res.Body, patterns, found)
-	return res, refused, nil
+	return res, outcome, nil
 }
 
 // patient ends the call when the vendor falls silent in the middle of its answer.

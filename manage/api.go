@@ -30,7 +30,8 @@ type rollbackRequest struct {
 }
 
 type releaseRequest struct {
-	Reason string `json:"reason"`
+	Attempt string `json:"attempt"`
+	Reason  string `json:"reason"`
 }
 
 type refreshRequest struct {
@@ -97,14 +98,10 @@ var routes = map[string]route{
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
 		}
-		if q.Reason == "" {
-			return nil, &problem{http.StatusBadRequest, "reason is required"}
+		if q.Reason == "" || q.Attempt == "" {
+			return nil, &problem{http.StatusBadRequest, "attempt and reason are required"}
 		}
-		err := c.store.Release(r.Context(), r.PathValue("id"), by, q.Reason)
-		if errors.Is(err, state.ErrNotFound) {
-			err = &problem{http.StatusNotFound, "no such reservation is held"}
-		}
-		return map[string]bool{"released": true}, err
+		return map[string]bool{"released": true}, c.release(r.Context(), r.PathValue("id"), q.Attempt, by, q.Reason)
 	}},
 	"POST /v1/explain": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) {
 		var q ExplainRequest

@@ -27,6 +27,7 @@ type Decision struct {
 	// limited is the grant whose daily limit the call takes from, suspensions the version the call was judged by.
 	limited     *Grant
 	suspensions int64
+	attempt     string // the reservation's, once there is one
 	sentAt      time.Time
 	answerMs    int64
 	masked      bool
@@ -63,7 +64,7 @@ type Auth interface {
 
 // AnswerReader is an Auth that must see the whole answer before the caller does, such as to verify it.
 type AnswerReader interface {
-	// Answer returns the body for the caller. Refused means a proof that the vendor did not carry the call out. An error
-	// withholds the answer; the call may still have taken effect.
-	Answer(ctx context.Context, call *Call, res *http.Response, body []byte) (out []byte, refused bool, err error)
+	// Answer returns the body for the caller and what it proves. An error withholds the answer; the call may still have
+	// taken effect.
+	Answer(ctx context.Context, call *Call, res *http.Response, body []byte) (out []byte, proves Outcome, err error)
 }

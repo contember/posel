@@ -239,13 +239,13 @@ func AddCommands(root *cobra.Command) {
 		return show("/v1/limits/" + url.PathEscape(args[0]))(nil)
 	}, nil, cobra.ExactArgs(1))
 	var why string
-	add("release <reservation>", "Takes an amount out of its day's total; the same operation still cannot be sent again", func(args []string) error {
+	add("release <reservation> <attempt>", "Takes the amount of one attempt out of its day's total; the same operation still cannot be sent again", func(args []string) error {
 		var out json.RawMessage
-		return c.do(http.MethodPost, "/v1/reservations/"+url.PathEscape(args[0])+"/release", releaseRequest{why}, &out)
+		return c.do(http.MethodPost, "/v1/reservations/"+url.PathEscape(args[0])+"/release", releaseRequest{args[1], why}, &out)
 	}, func(cmd *cobra.Command) {
 		cmd.Flags().StringVar(&why, "reason", "", "why, such as what the vendor shows")
 		_ = cmd.MarkFlagRequired("reason")
-	}, cobra.ExactArgs(1))
+	}, cobra.ExactArgs(2))
 
 	var q ExplainRequest
 	var bodyFile string

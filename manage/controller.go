@@ -59,6 +59,7 @@ func (c *Controller) Restore(ctx context.Context) error {
 	}
 	active, spec, err := c.current(ctx)
 	if err == nil && active == 0 {
+		c.log.Warn("the state holds no revision, so no traffic is accepted; if this is not the first start, its totals, sent operations and suspensions are lost too")
 		return nil
 	}
 	if err != nil && !errors.Is(err, errUnreadable) {
@@ -95,6 +96,21 @@ func (c *Controller) reject(ctx context.Context, r state.AuditRecord, status int
 		c.log.Error("a refusal is not in the audit", "actor", r.Actor, "action", r.Action, "result", r.Result, "error", err)
 	}
 	return &problem{status, text}
+}
+
+// release believes a person about one attempt. What they looked up before says nothing about a later one.
+func (c *Controller) release(ctx context.Context, id, attempt, by, reason string) error {
+	err := c.store.Release(ctx, id, attempt, by, reason)
+	refused := func(result string, status int, text string) error {
+		return c.reject(ctx, state.AuditRecord{Actor: by, Action: "release", Target: state.ReleaseTarget(id, attempt), Result: result, Reason: reason}, status, text)
+	}
+	switch {
+	case errors.Is(err, state.ErrNotFound):
+		return refused("unknown", http.StatusNotFound, "no such reservation")
+	case errors.Is(err, state.ErrOtherAttempt), errors.Is(err, state.ErrDone), errors.Is(err, state.ErrRunning):
+		return refused("conflict", http.StatusConflict, err.Error()+"; nothing was released")
+	}
+	return err
 }
 
 // errUnreadable: the revision is there, but this binary does not accept its spec.

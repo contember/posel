@@ -35,7 +35,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if err := a.serve(rec, r, d); err != nil {
-		failure = AsFailure(err)
+		failure = a.whole(r.Context(), d, AsFailure(err))
 		clear(rec.Header())
 		if !rec.received {
 			// Otherwise the server would wait for the rest of the request before it answers.
@@ -87,13 +87,10 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 		return cmp.Or(cutBefore(ctx), f)
 	}
 	a.brake.note(call, d)
-	if f := a.brake.check(d); f != nil {
-		return f
-	}
 	if f := s.judge(ctx, w, r, u, d); f != nil {
 		return f
 	}
-	// Judged again with the grant known: a suspension may name the grant, or have come while the body was read.
+	// Only now: a suspension may name the grant, and a repeated operation is recognized by its fields.
 	if f := a.brake.decide(call, d); f != nil {
 		return f
 	}
