@@ -43,7 +43,7 @@ An upstream can bound how many calls go out, so that a fault in one application 
 calls: {atOnce: 10, perMinute: 300}
 ```
 
-A call over a limit is `refused` with status 429 and the reason `calls-at-once` or `calls-per-minute`. It is not queued. `perMinute` holds for any 60 seconds. A call counts once it is allowed, also when it then fails before it is sent. The counts belong to the origin, so a new revision does not start them anew, and a restart does. Each instance counts alone: with two of them the vendor may get twice as many.
+A call over a limit is `refused` with status 429 and the reason `calls-at-once` or `calls-per-minute`. It is not queued. `perMinute` holds for any 60 seconds. A call counts once it is allowed, also when it then fails before it is sent. One that ends as `refused` after all, for example over a daily limit, gives its place in the minute back. A limit that is added while calls run counts those for `atOnce`; `perMinute` counts from then on. The counts belong to the origin, so a new revision does not start them anew, and a restart does. Each instance counts alone: with two of them the vendor may get twice as many.
 
 ## Two files
 
@@ -184,7 +184,7 @@ See `examples/json-login.yaml`.
 
 ## Running it
 
-`Dockerfile` builds an image with the binary, CA certificates and nothing else: no shell, no root. It needs no writable disk when the state is a table. Give it the bootstrap at `/etc/posel/posel.yaml` or another `--config`.
+`Dockerfile` builds an image with the binary, CA certificates and nothing else: no shell, no root. It needs no writable disk when the state is a table. Give it the bootstrap at `/etc/posel/posel.yaml` or another `--config`. A published version is never replaced: a new image has a new tag.
 
 `health: 127.0.0.1:8081` in the bootstrap opens a port that answers `GET /health` over plain HTTP: 200 when a revision runs, 503 when none does or the process is ending. `posel health --config …` asks it from inside the container and ends with 0 or 1. Health does not depend on the state's table, a secret or a vendor: to restart Posel would mend none of them.
 

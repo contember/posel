@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -38,10 +39,12 @@ type pace struct {
 
 func newPace() *pace { return &pace{running: map[string]int{}, times: map[string][]time.Time{}} }
 
-// enter counts one call or refuses it. A refused call takes nothing.
-func (p *pace) enter(origin string, c *Calls, now time.Time) (leave func(), _ *Failure) {
+// enter counts one call or refuses it. A refused call takes nothing, so one that is refused later gives its place in the
+// minute back.
+func (p *pace) enter(origin string, c *Calls, now time.Time) (leave func(refused bool), _ *Failure) {
 	if c == nil {
-		return func() {}, nil
+		// Counted all the same: a limit that comes while calls run must know them.
+		c = &Calls{}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -60,9 +63,13 @@ func (p *pace) enter(origin string, c *Calls, now time.Time) (leave func(), _ *F
 		p.times[origin] = append(times, now)
 	}
 	p.running[origin]++
-	return func() {
+	return func(refused bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.running[origin]--
+		// Each entry stands for one call, and equal ones are the same.
+		if i := slices.Index(p.times[origin], now); refused && c.PerMinute != nil && i >= 0 {
+			p.times[origin] = slices.Delete(p.times[origin], i, i+1)
+		}
 	}, nil
 }

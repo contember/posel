@@ -57,6 +57,42 @@ func TestHealth(t *testing.T) {
 	eventually(t, "nobody answers", func() bool { return strings.Contains(ask(), "refused") })
 }
 
+// A call that only the last check refuses takes nothing from the minute. A limit that comes later counts what runs.
+func TestCallLimitsCountWhatGoesOut(t *testing.T) {
+	w := newWorld(t)
+	w.secret("shop", unique("key"))
+	arrived, done := make(chan bool, 1), make(chan bool)
+	w.vendor(shopHost, func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/orders/slow" {
+			arrived <- true
+			select {
+			case <-done:
+			case <-r.Context().Done():
+			}
+		}
+		respond(rw, 200, `{}`)
+	})
+	const daily = "  back: {principal: web, upstream: shop, method: POST, path: /back, fields: {amount: {max: 10}}, daily: {amount: amount, max: 5, once: [X-Posel-Operation]}}\n"
+	spec := func(calls string) string {
+		return strings.Replace(w.shopSpec(10, daily), "origin: https://shop.example.com", "origin: https://shop.example.com"+calls, 1)
+	}
+	p := w.controller(options{})
+	p.apply(spec("\n    calls: {perMinute: 1}"), 0)
+	p.post(shopHost, "/back", `{"amount":1}`).want(t, 400, "refused", "operation-missing")
+	p.call(ask{method: "POST", host: shopHost, uri: "/back", body: `{"amount":6}`, header: map[string]string{"X-Posel-Operation": "operation-1"}}).want(t, 403, "refused", "daily-limit")
+	p.get(shopHost, "/orders/1").want(t, 200, "answered", "")
+	p.get(shopHost, "/orders/1").want(t, 429, "refused", "calls-per-minute")
+
+	p.apply(spec(""), 1)
+	slow := make(chan answer, 1)
+	go func() { slow <- p.get(shopHost, "/orders/slow") }()
+	<-arrived
+	p.apply(spec("\n    calls: {atOnce: 1}"), 2)
+	p.get(shopHost, "/orders/1").want(t, 429, "refused", "calls-at-once")
+	close(done)
+	(<-slow).want(t, 200, "answered", "")
+}
+
 // The limits hold for the upstream whatever it is called and whichever revision runs.
 func TestCallLimits(t *testing.T) {
 	w := newWorld(t)

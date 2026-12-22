@@ -9,7 +9,7 @@ func TestPace(t *testing.T) {
 	const origin = "https://shop.example.com"
 	start := time.Now()
 	p := newPace()
-	try := func(when string, c *Calls, at time.Duration, want string) func() {
+	try := func(when string, c *Calls, at time.Duration, want string) func(refused bool) {
 		t.Helper()
 		leave, f := p.enter(origin, c, start.Add(at))
 		got := ""
@@ -31,9 +31,9 @@ func TestPace(t *testing.T) {
 			t.Error("another upstream has its own count")
 		}
 	}
-	first()
+	first(false)
 	last := try("after one has ended", two, 0, "")
-	last()
+	last(false)
 
 	p = newPace()
 	minute := &Calls{PerMinute: new(2)}
@@ -50,6 +50,21 @@ func TestPace(t *testing.T) {
 	both := &Calls{AtOnce: new(1), PerMinute: new(2)}
 	leave := try("first", both, 0, "")
 	try("second", both, 0, "calls-at-once")
-	leave()
+	leave(false)
 	try("third", both, 0, "")
+
+	// A limit that comes while calls run knows them.
+	p = newPace()
+	running := try("without a limit", nil, 0, "")
+	try("it still runs", &Calls{AtOnce: new(1)}, 0, "calls-at-once")
+	running(false)
+	try("it has ended", &Calls{AtOnce: new(1)}, 0, "")
+
+	// Only a call that was refused after all gives its own place back.
+	p = newPace()
+	try("first", minute, 0, "")
+	try("second", minute, 10*time.Second, "")(true)
+	try("third", minute, 20*time.Second, "")(false)
+	try("fourth", minute, 59*time.Second, "calls-per-minute")
+	try("the first is a minute old", minute, 60*time.Second, "")
 }
