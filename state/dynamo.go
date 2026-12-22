@@ -385,13 +385,14 @@ func list[T any](ctx context.Context, s *Dynamo, pk string, p Page) ([]T, error)
 		in.ExpressionAttributeValues[":before"] = text(order(p.Before))
 	}
 	out := []T{}
-	return out, s.query(ctx, in, p.Limit, func(i item) error {
+	err := s.query(ctx, in, p.Limit, func(i item) error {
 		v, err := read[T](i)
 		if err == nil {
 			out = append(out, *v)
 		}
 		return err
 	})
+	return out, err
 }
 
 func (s *Dynamo) Revisions(ctx context.Context, p Page) ([]Revision, error) {
