@@ -107,7 +107,10 @@ func (b *Bootstrap) compile(spec *core.Spec) (object, error) {
 		certificates = append(certificates, object{"certificate": t.Certificate, "key": t.Key, "tags": []string{name}})
 		servers[name] = object{
 			"listen": []string{listen}, "protocols": []string{"h1", "h2"},
-			"automatic_https":         object{"disable": true},
+			"automatic_https": object{"disable": true},
+			// Callers connect to our name and keep the vendor's in Host. The check guards servers whose policies differ
+			// by name; here every name has the same one.
+			"strict_sni_host":         false,
 			"read_header_timeout":     "10s",
 			"idle_timeout":            "2m",
 			"max_header_bytes":        32 << 10,
