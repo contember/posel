@@ -136,6 +136,8 @@ func TestSpecIsStrict(t *testing.T) {
 		"repeated key":             {"  read:", "  refund: {}\n  read:", "already defined"},
 		"unknown principal":        {"principal: web, upstream: shop, method: GET", "principal: wob, upstream: shop, method: GET", "wob"},
 		"default port spelled out": {"https://shop.example.com", "https://shop.example.com:443", "default port"},
+		"port in another form":     {"https://shop.example.com", "https://shop.example.com:0443", "leading zeros"},
+		"credential in an address": {w.path("jwks.json"), "'https://keys.example.com/jwks?key=abc'", "without a query"},
 		"plain http":               {"https://shop", "http://shop", "https"},
 		"target not allowed":       {"https://shop.example.com", "https://shop.example.org", "allows"},
 		"pattern in the method":    {"method: GET", "method: '*'", "method"},

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -65,7 +64,7 @@ func (t *Token) Provision(ctx caddy.Context) (err error) {
 		return err
 	}
 	if strings.Contains(t.Keys, "://") {
-		u, err := url.Parse(t.Keys)
+		u, err := core.ParseEndpoint(t.Keys)
 		if err != nil {
 			return err
 		}

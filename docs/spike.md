@@ -28,7 +28,7 @@ A controller keeps revisions, suspensions and the audit in one file and serves t
 
 - An apply names the revision it was planned against. If another one is active, it fails.
 - A rollback applies an old spec as a new revision.
-- A suspension is kept apart from the spec. No apply or rollback lifts it, not even one that renames the target. A new grant that allows the same call by another path is not covered; suspend the upstream or the principal for that.
+- A suspension is kept apart from the spec. No apply or rollback lifts it, not even one that renames the target, its trust or its path parameters. An endpoint is known by its hosts, so one apply that changes both its name and its hosts does leave the suspension. A new grant that allows the same call by another path is not covered; suspend the upstream or the principal for that.
 - A suspension also cuts running calls. One the vendor may already have ends as `maybe-sent`; an answer that has begun is broken off.
 - An apply, a rollback and a reload do not cut running calls. An open stream goes on under the rules it started with.
 

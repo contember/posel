@@ -86,6 +86,9 @@ func (r *Replica) Run(app *core.App) error {
 	r.report = Report{Instance: r.Instance, Binary: core.Binary(), Modules: core.Modules()}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
+	// The first news has a deadline too: after a reload, calls from before it may still be running.
+	until := time.Now().Add(time.Duration(r.MaxStaleness))
+	app.SetSuspensions(nil, &until)
 	go func() {
 		for {
 			if err := r.sync(ctx); err != nil && ctx.Err() == nil {

@@ -199,7 +199,7 @@ func scrub(v any) (any, bool) {
 	switch v := v.(type) {
 	case map[string]any:
 		for key, child := range v {
-			if strings.Contains(strings.ToLower(key), "access_token") {
+			if namesCredential(key) {
 				delete(v, key)
 				changed = true
 				continue
@@ -213,7 +213,7 @@ func scrub(v any) (any, bool) {
 			v[i], changed = c, changed || did
 		}
 	case string:
-		if !strings.Contains(v, "access_token=") && !strings.Contains(v, "appsecret_proof=") {
+		if !namesCredential(v) {
 			return v, false
 		}
 		u, err := url.Parse(v)
@@ -225,12 +225,23 @@ func scrub(v any) (any, bool) {
 		q.Del("appsecret_proof")
 		u.RawQuery = q.Encode()
 		// Text that is no link, or a link with the token elsewhere, goes as a whole.
-		if out := u.String(); u.Host != "" && !strings.Contains(out, "access_token=") && !strings.Contains(out, "appsecret_proof=") {
+		if out := u.String(); u.Host != "" && !namesCredential(out) {
 			return out, true
 		}
 		return "", true
 	}
 	return v, changed
+}
+
+var unescape = strings.NewReplacer("%25", "%", "%5f", "_")
+
+// namesCredential looks through letter case and any depth of URL encoding, as in a link inside a link.
+func namesCredential(s string) bool {
+	s = strings.ToLower(s)
+	for next := unescape.Replace(s); next != s; next = unescape.Replace(s) {
+		s = next
+	}
+	return strings.Contains(s, "access_token") || strings.Contains(s, "appsecret_proof")
 }
 
 var (

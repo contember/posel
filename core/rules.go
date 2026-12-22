@@ -153,13 +153,27 @@ func (rs Rules) find(path string) *Rule {
 	var found *Rule
 	longest := -1
 	for name, r := range rs {
-		prefix, ok := strings.CutSuffix(name, ".**")
-		if ok && len(prefix) > longest && (path == prefix || strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[]")) {
+		if prefix, ok := strings.CutSuffix(name, ".**"); ok && len(prefix) > longest && within(path, prefix) {
 			found, longest = r, len(prefix)
+		}
+	}
+	// Some vendors read names without regard to case. `Total` must not pass by a wide rule beside one for `total`.
+	folded := foldCase(path)
+	for name := range rs {
+		prefix, tree := strings.CutSuffix(name, ".**")
+		if len(prefix) > longest && (folded == foldCase(prefix) || tree && within(folded, foldCase(prefix))) {
+			return nil
 		}
 	}
 	return found
 }
+
+func within(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[]")
+}
+
+// foldCase goes both ways, since a few letters have two lower-case forms.
+func foldCase(s string) string { return strings.ToLower(strings.ToUpper(s)) }
 
 // check returns the name of the first field that breaks the rules, or "".
 func (rs Rules) check(fields []Field) string {

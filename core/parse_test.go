@@ -139,10 +139,12 @@ func TestRulesOnStructure(t *testing.T) {
 		{"every element is complete", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":2,"tags":["y"]}]}`, ""},
 		{"one element lacks a field", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","tags":["y"]}]}`, "lines[].n"},
 		{"one element lacks an array", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":1}]}`, "lines[].tags[]"},
+		{"the narrower subtree in other letters", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"Pay":{"amount":1000}}}`, "data.Pay.amount"},
+		{"the exact rule in other letters", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"\u212aind":"b"}}`, "data.\u212aind"},
 		{"the narrower subtree decides", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"pay":{"amount":1000}}}`, "data.pay.amount"},
 	} {
 		limit := json.Number("100")
-		rules := Rules{"lines[].sku": {}, "lines[].n": {}, "lines[].tags[]": {}, "data.**": {}, "data.pay.**": {Max: &limit}}
+		rules := Rules{"lines[].sku": {}, "lines[].n": {}, "lines[].tags[]": {}, "data.**": {}, "data.pay.**": {Max: &limit}, "data.kind": {Optional: true, In: []json.RawMessage{[]byte(`"a"`)}}}
 		if err := rules.prepare(); err != nil {
 			t.Fatal(err)
 		}
@@ -154,6 +156,32 @@ func TestRulesOnStructure(t *testing.T) {
 			if got := rules.check(fields); got != c.want {
 				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
 			}
+		}
+	}
+}
+
+func TestOriginHasOneSpelling(t *testing.T) {
+	for origin, want := range map[string]bool{
+		"https://shop.example.com":        true,
+		"https://shop.example.com:8443":   true,
+		"https://192.0.2.1":               true,
+		"https://[2001:db8::1]:8443":      true,
+		"https://shop.example.com:443":    false,
+		"https://shop.example.com:0443":   false,
+		"https://shop.example.com:":       false,
+		"https://shop.example.com.":       false,
+		"https://Shop.example.com":        false,
+		"https://sh\u00f6p.example.com":   false,
+		"https://[2001:db8:0::1]":         false,
+		"https://[2001:DB8::1]":           false,
+		"https://[::ffff:192.0.2.1]":      false,
+		"https://192.0.513":               false,
+		"https://0xc0.0.2.0x1":            false,
+		"https://user@shop.example.com":   false,
+		"https://shop.example.com/orders": false,
+	} {
+		if _, err := ParseOrigin(origin); (err == nil) != want {
+			t.Errorf("%s: %v", origin, err)
 		}
 	}
 }

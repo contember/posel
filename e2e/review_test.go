@@ -53,10 +53,18 @@ func TestSuspensionFollowsRenames(t *testing.T) {
 	spec := w.shopSpec(10, "")
 	p.apply(spec, 0)
 	revision := 1
-	for what, change := range map[string][2]string{"principal/web": {"web", "frontend"}, "grant/read": {"  read:", "  view:"}, "upstream/shop": {"  shop:", "  store:"}} {
-		kind, target, _ := strings.Cut(what, "/")
+	for _, c := range []struct {
+		what   string
+		change []string
+	}{
+		{"principal/web", []string{"web", "frontend"}},
+		{"principal/web", []string{"web", "frontend", "platform", "cluster"}},
+		{"grant/read", []string{"  read:", "  view:", "{id}", "{order}"}},
+		{"upstream/shop", []string{"  shop:", "  store:"}},
+	} {
+		kind, target, _ := strings.Cut(c.what, "/")
 		id := strings.TrimSpace(p.ok("operator", "pause", "--"+kind, target, "--reason", "incident"))
-		renamed := strings.ReplaceAll(spec, change[0], change[1])
+		renamed := strings.NewReplacer(c.change...).Replace(spec)
 		if kind == "upstream" {
 			renamed = strings.ReplaceAll(renamed, "upstream: shop", "upstream: store")
 		}
@@ -65,12 +73,33 @@ func TestSuspensionFollowsRenames(t *testing.T) {
 		}
 		p.apply(renamed, revision)
 		if a := p.get(shopHost, "/orders/1"); a.reason != "suspended" {
-			t.Errorf("%s: %s", what, a)
+			t.Errorf("%s: %s", c.what, a)
 		}
 		p.apply(spec, revision+1)
 		revision += 2
 		p.ok("operator", "resume", id)
 		p.get(shopHost, "/orders/1").want(t, 200, "answered", "")
+	}
+}
+
+// A reload that fails leaves the old configuration running, so its suspensions must hold. Caddy starts its parts in
+// random order, hence the repetition.
+func TestNativeReloadFailureKeepsTheBrake(t *testing.T) {
+	w := newWorld(t)
+	w.shop()
+	p := w.controller(options{extra: "adminSocket: " + w.path("admin.sock") + "\n"})
+	p.apply(w.shopSpec(10, ""), 0)
+	p.ok("operator", "pause", "--upstream", "shop", "--reason", "incident")
+	taken := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer taken.Close()
+	o := options{addr: taken.Addr().String(), name: "standalone", spec: w.shopSpec(10, ""), extra: "adminSocket: " + w.path("admin.sock") + "\n"}
+	config := w.bootstrap(&o)
+	for range 8 {
+		out, err := exec.Command(binary("posel"), "reload", "--config", config, "--adapter", "posel", "--address", "unix/"+w.path("admin.sock")).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "address already in use") {
+			t.Fatalf("the reload should fail on its port: %v %s", err, out)
+		}
+		p.get(shopHost, "/orders/1").refused(t, "suspended")
 	}
 }
 

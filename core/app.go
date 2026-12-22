@@ -125,13 +125,12 @@ func (a *App) Provision(ctx caddy.Context) error {
 		return err
 	}
 	a.Secrets, a.Tokens = state.(*shared).secrets, state.(*shared).tokens
-	stop, _, err := sharedState.LoadOrNew(brakeKey, func() (caddy.Destructor, error) {
-		return &brake{calls: map[*Decision]context.CancelCauseFunc{}}, nil
-	})
+	stop, _, err := sharedState.LoadOrNew(brakeKey, func() (caddy.Destructor, error) { return newBrake(), nil })
 	if err != nil {
 		return err
 	}
 	a.brake = stop.(*brake)
+	a.brake.join(a)
 	quietStandardLog()
 	if a.ManagementRaw != nil {
 		if a.Spec != nil {
@@ -157,8 +156,6 @@ func (a *App) Start() error {
 	if a.management != nil {
 		return a.management.Run(a)
 	}
-	// Without management there is nobody to suspend or to resume.
-	a.SetSuspensions(nil, nil)
 	return nil
 }
 
@@ -174,6 +171,7 @@ func (a *App) Cleanup() error {
 	// Caddy gives the standard logger back when it drops a configuration, after a reload the one still running.
 	quietStandardLog()
 	if a.brake != nil {
+		a.brake.leave(a)
 		if _, err := sharedState.Delete(brakeKey); err != nil {
 			return err
 		}

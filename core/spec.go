@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -234,10 +235,27 @@ func ParseOrigin(origin string) (*url.URL, error) {
 		return nil, fmt.Errorf("origin %q must be https://host[:port]", origin)
 	}
 	// One vendor has one spelling, or a suspension could be left by another.
-	if u.Port() == "443" || strings.HasSuffix(u.Hostname(), ".") || strings.HasSuffix(u.Host, ":") {
-		return nil, fmt.Errorf("origin %q: leave out the default port and a trailing dot", origin)
+	if !plainHost(u.Hostname()) {
+		return nil, fmt.Errorf("origin %q: the host must be a plain ASCII name or an address in its shortest form", origin)
+	}
+	if port := u.Port(); port == "443" || strings.HasSuffix(u.Host, ":") || port != "" && !plainPort.MatchString(port) {
+		return nil, fmt.Errorf("origin %q: leave out the default port and leading zeros", origin)
 	}
 	return u, nil
+}
+
+var (
+	plainPort = regexp.MustCompile(`^[1-9][0-9]{0,4}$`)
+	hostName  = regexp.MustCompile(`^([a-z0-9_-]+\.)*[a-z0-9_-]+$`)
+	// Some resolvers read such a name as an address: 127.1, 0x7f.1.
+	numericName = regexp.MustCompile(`(^|\.)([0-9]+|0x[0-9a-f]*)$`)
+)
+
+func plainHost(host string) bool {
+	if address, err := netip.ParseAddr(host); err == nil {
+		return address.String() == host && address.Zone() == "" && !address.Is4In6()
+	}
+	return hostName.MatchString(host) && !numericName.MatchString(host)
 }
 
 // place is what a suspension remembers of the upstream: where it leads, or where a module here answers.

@@ -104,6 +104,7 @@ func (c *Controller) Run(app *core.App) error {
 	defer c.store.changes.Unlock()
 	c.store.live[app] = true
 	if err := c.publish(); err != nil {
+		delete(c.store.live, app)
 		return err
 	}
 	active := c.store.Active()
@@ -134,7 +135,9 @@ func (c *Controller) has(who, role string) bool {
 func (c *Controller) publish() error {
 	list, _, err := c.store.Suspensions()
 	if err == nil {
-		c.app.SetSuspensions(list, nil)
+		for app := range c.store.live {
+			app.SetSuspensions(list, nil)
+		}
 	}
 	return err
 }
@@ -168,9 +171,15 @@ func (c *Controller) apply(spec *core.Spec, expected int, by string, rollbackOf 
 	if active > 0 && current.Hash() == spec.Hash() {
 		return &applied{Revision: active, Unchanged: true, Changes: []string{}}, nil
 	}
-	if err := c.app.Check(spec); err != nil {
-		_ = c.store.Audit(AuditRecord{Actor: by, Action: "apply", Result: "invalid"})
-		return nil, &problem{http.StatusUnprocessableEntity, err.Error()}
+	// This request may have started before a reload that has replaced its app.
+	if len(c.store.live) == 0 {
+		return nil, &problem{http.StatusServiceUnavailable, "this controller has been replaced"}
+	}
+	for app := range c.store.live {
+		if err := app.Check(spec); err != nil {
+			_ = c.store.Audit(AuditRecord{Actor: by, Action: "apply", Result: "invalid"})
+			return nil, &problem{http.StatusUnprocessableEntity, err.Error()}
+		}
 	}
 	r, err := c.store.Put(spec, expected, by, rollbackOf)
 	if errors.Is(err, errConflict) {
@@ -179,7 +188,6 @@ func (c *Controller) apply(spec *core.Spec, expected int, by string, rollbackOf 
 	if err != nil {
 		return nil, err
 	}
-	// This request may have started before a reload that has replaced its app.
 	for app := range c.store.live {
 		if err := app.Activate(spec, r.ID); err != nil {
 			return nil, &problem{http.StatusInternalServerError, "stored, but not active here: " + err.Error()}
