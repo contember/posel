@@ -25,26 +25,33 @@ import (
 
 type instance struct {
 	*Controller
-	path string
 	logs *strings.Builder
 	file *state.File
 }
 
 func newInstance(t *testing.T, path string) *instance {
 	t.Helper()
-	i := &instance{path: path, logs: &strings.Builder{}}
+	file, err := state.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return instanceOver(t, file)
+}
+
+// instanceOver shares a store with others, as two processes share a table.
+func instanceOver(t *testing.T, file *state.File) *instance {
+	t.Helper()
+	i := &instance{file: file, logs: &strings.Builder{}}
 	log := slog.New(slog.NewTextHandler(i.logs, nil))
 	app, err := core.New(core.Config{}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if i.file, err = state.OpenFile(path); err != nil {
-		t.Fatal(err)
-	}
 	if i.Controller, err = NewController(app, i.file, nil, log); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = i.file.Close(); app.Close() })
+	t.Cleanup(func() { app.Close() })
 	return i
 }
 
@@ -98,14 +105,14 @@ func TestCrashBetweenCommitAndPublish(t *testing.T) {
 	}
 	// What apply does up to the commit.
 	next := spec(t, "shop", "api.example.com")
-	list, _, err := i.store.Suspensions(t.Context())
+	list, version, err := i.store.Suspensions(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for n := range list {
 		list[n].Follow(next)
 	}
-	if _, err := i.store.Put(t.Context(), next, list, 1, "ann", 0); err != nil {
+	if _, err := i.store.Put(t.Context(), state.Change{Spec: next, Suspensions: list, Version: version, Expected: 1, By: "ann"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := i.file.Close(); err != nil {
@@ -198,7 +205,7 @@ func TestUnreadableSpecCanBeReplaced(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
 	broken := spec(t, "shop", "shop.example.com")
 	broken.Upstreams["shop"].Origin = "http://shop.example.com"
-	if _, err := i.store.Put(t.Context(), broken, nil, 0, "ann", 0); err != nil {
+	if _, err := i.store.Put(t.Context(), state.Change{Spec: broken, By: "ann"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := i.Restore(t.Context()); err != nil {
@@ -223,7 +230,7 @@ func TestStopWithoutTheSpecSurvivesARename(t *testing.T) {
 	if _, err := i.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := i.store.Suspend(t.Context(), core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "olga", Forms: []core.Form{{Name: "shop"}}}); err != nil {
+	if err := i.store.Suspend(t.Context(), core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "olga", Forms: []core.Form{{Name: "shop"}}}, 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := i.apply(t.Context(), spec(t, "store", "shop.example.com"), 1, "ann", 0); err != nil {
@@ -280,4 +287,163 @@ func TestSlowChangeIsAnswered(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Error(res.Status)
 	}
+}
+func (i *instance) sees(t *testing.T) {
+	t.Helper()
+	if err := i.follow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two instances over one store: each takes over what the other stored, and a stop meets a spec it was not made for.
+func TestInstancesFollowEachOther(t *testing.T) {
+	a := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	b := instanceOver(t, a.file)
+	if _, err := a.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	if running, _ := b.app.Active(); running != 1 {
+		t.Fatalf("revision %d runs", running)
+	}
+	if _, err := b.apply(t.Context(), spec(t, "store", "shop.example.com"), 1, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	// It has not seen the new name yet, and its stop still learns it.
+	x, err := a.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "store", Reason: "incident"}, "olga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	if !b.stopped(t, "store") {
+		t.Fatal("the stop of another instance does not hold")
+	}
+	if _, err := b.apply(t.Context(), spec(t, "store", "api.example.com"), 2, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.apply(t.Context(), spec(t, "depot", "api.example.com"), 3, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	a.sees(t)
+	if running, _ := a.app.Active(); running != 4 || !a.stopped(t, "depot") {
+		t.Fatalf("revision %d runs, stopped %v", running, a.stopped(t, "depot"))
+	}
+	if err := a.resume(t.Context(), x.ID, "olga"); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	if b.stopped(t, "depot") {
+		t.Fatal("a resumed upstream is still stopped elsewhere")
+	}
+
+	// A newer binary may store what this one cannot run.
+	newer := spec(t, "shop", "shop.example.com")
+	newer.Upstreams["shop"].Auth = append(newer.Upstreams["shop"].Auth, []byte(`{"module":"later"}`))
+	_, version, err := a.store.Suspensions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.Put(t.Context(), state.Change{Spec: newer, Version: version, Expected: 4, By: "ann"}); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	b.sees(t)
+	if running, _ := b.app.Active(); running != 4 || strings.Count(b.logs.String(), "does not run here") != 1 {
+		t.Fatalf("revision %d runs\n%s", running, b.logs)
+	}
+}
+
+// interfering lets another instance act right before a write reaches the store.
+type interfering struct {
+	state.Store
+	before func()
+}
+
+func (s *interfering) act() {
+	if f := s.before; f != nil {
+		s.before = nil
+		f()
+	}
+}
+
+func (s *interfering) Put(ctx context.Context, c state.Change) (*state.Revision, error) {
+	s.act()
+	return s.Store.Put(ctx, c)
+}
+
+func (s *interfering) Suspend(ctx context.Context, x core.Suspension, revision int) error {
+	s.act()
+	return s.Store.Suspend(ctx, x, revision)
+}
+
+// A rename at one instance and a stop at another meet in the middle. The stop covers the new name either way.
+func TestStopMeetsApply(t *testing.T) {
+	stop := suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}
+	start := func(t *testing.T) (a, b *instance, between *interfering) {
+		a = newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+		b = instanceOver(t, a.file)
+		if _, err := a.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+			t.Fatal(err)
+		}
+		b.sees(t)
+		between = &interfering{Store: a.store}
+		a.store = between
+		return a, b, between
+	}
+	// The origin changes first and the name after it, so only a stop that learned the origin holds.
+	rename := func(t *testing.T, i *instance) {
+		t.Helper()
+		if _, err := i.apply(t.Context(), spec(t, "store", "api.example.com"), 2, "ann", 0); err != nil {
+			t.Fatal(err)
+		}
+		if !i.stopped(t, "store") {
+			t.Error("the stop lost its target")
+		}
+	}
+	t.Run("a stop during an apply", func(t *testing.T) {
+		a, b, between := start(t)
+		between.before = func() {
+			if _, err := b.suspend(t.Context(), stop, "olga"); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := a.apply(t.Context(), spec(t, "shop", "api.example.com"), 1, "ann", 0); err != nil {
+			t.Fatal(err)
+		}
+		rename(t, a)
+	})
+	t.Run("an apply during a stop", func(t *testing.T) {
+		a, b, between := start(t)
+		between.before = func() {
+			if _, err := b.apply(t.Context(), spec(t, "shop", "api.example.com"), 1, "ann", 0); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := a.suspend(t.Context(), stop, "olga"); err != nil {
+			t.Fatal(err)
+		}
+		rename(t, b)
+	})
+	t.Run("two applies", func(t *testing.T) {
+		a, b, between := start(t)
+		between.before = func() {
+			if _, err := b.apply(t.Context(), spec(t, "shop", "api.example.com"), 1, "ann", 0); err != nil {
+				t.Error(err)
+			}
+		}
+		var p *problem
+		if _, err := a.apply(t.Context(), spec(t, "shop", "other.example.com"), 1, "bob", 0); !errors.As(err, &p) || p.status != http.StatusConflict {
+			t.Fatalf("got %v", err)
+		}
+		if r := a.lastAudit(t); r.Actor != "bob" || r.Result != "conflict" {
+			t.Errorf("%+v", r)
+		}
+		// The same with a file at the start: the second one finds its spec applied.
+		if err := a.Fix(t.Context(), spec(t, "shop", "api.example.com")); err != nil {
+			t.Fatal(err)
+		}
+		if running, _ := a.app.Active(); running != 2 {
+			t.Errorf("revision %d", running)
+		}
+	})
 }

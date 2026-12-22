@@ -1,0 +1,161 @@
+package e2e
+
+import (
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+// line is a way to a server that can be cut and mended.
+type line struct {
+	net.Listener
+	mu    sync.Mutex
+	cut   bool
+	conns []net.Conn
+}
+
+func lineTo(t *testing.T, address string) *line {
+	l := &line{Listener: must(net.Listen("tcp", "127.0.0.1:0"))}
+	t.Cleanup(func() { l.Close(); l.set(true) })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			far, err := net.Dial("tcp", address)
+			l.mu.Lock()
+			if err != nil || l.cut {
+				c.Close()
+				if far != nil {
+					far.Close()
+				}
+			} else {
+				l.conns = append(l.conns, c, far)
+				go func() { _, _ = io.Copy(far, c); far.Close() }()
+				go func() { _, _ = io.Copy(c, far); c.Close() }()
+			}
+			l.mu.Unlock()
+		}
+	}()
+	return l
+}
+
+func (l *line) set(cut bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cut = cut; cut {
+		for _, c := range l.conns {
+			c.Close()
+		}
+		l.conns = nil
+	}
+}
+
+// table makes a table in the local DynamoDB. The state and the environment are for the instances that share it.
+func table(t *testing.T) (state string, env []string, way *line) {
+	endpoint := os.Getenv("POSEL_TEST_DYNAMODB")
+	if endpoint == "" {
+		t.Skip("POSEL_TEST_DYNAMODB is not set")
+	}
+	name := "posel-" + rand.Text()
+	db := dynamodb.New(dynamodb.Options{Region: "eu-central-1", BaseEndpoint: &endpoint, Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")})
+	must(db.CreateTable(t.Context(), &dynamodb.CreateTableInput{
+		TableName: &name, BillingMode: types.BillingModePayPerRequest,
+		AttributeDefinitions: []types.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: "S"}, {AttributeName: aws.String("sk"), AttributeType: "S"}},
+		KeySchema:            []types.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: "HASH"}, {AttributeName: aws.String("sk"), KeyType: "RANGE"}},
+	}))
+	way = lineTo(t, strings.TrimPrefix(endpoint, "http://"))
+	state = fmt.Sprintf("{refresh: 200ms, dynamodb: {table: %s, region: eu-central-1, endpoint: 'http://%s'}}", name, way.Addr())
+	return state, []string{"AWS_ACCESS_KEY_ID=test", "AWS_SECRET_ACCESS_KEY=test"}, way
+}
+
+// Two processes over one table act as one: a stop, a new spec and the day's total hold at both.
+func TestInstancesShareState(t *testing.T) {
+	w := newWorld(t)
+	state, env, way := table(t)
+	v, _ := w.gateway()
+	a := w.controller(options{name: "a", state: state, env: env})
+	b := w.controller(options{name: "b", state: state, env: env})
+	a.apply(w.cardSpec(daily), 0)
+	eventually(t, "the other one runs the spec", func() bool { return b.soap(lookupXML(message(1))).status == 200 })
+
+	results := make(chan answer, 40)
+	for i := range 40 {
+		go func() { results <- []*posel{a, b}[i%2].soap(refundXML(message(100+i/2), "100")) }()
+	}
+	passed := 0
+	for range 40 {
+		if r := <-results; r.result == "answered" {
+			passed++
+		} else if r.reason != "already-sent" && r.reason != "daily-limit" {
+			t.Errorf("got %s", r)
+		}
+	}
+	if passed != 10 || a.total() != 1000 || b.total() != 1000 {
+		t.Fatalf("%d refunds passed, totals %d and %d", passed, a.total(), b.total())
+	}
+
+	id := strings.TrimSpace(b.ok("operator", "pause", "--upstream", "cards", "--reason", "incident"))
+	eventually(t, "the stop holds at the other one", func() bool { return a.soap(lookupXML(message(2))).reason == "suspended" })
+	b.soap(lookupXML(message(2))).refused(t, "suspended")
+	a.ok("operator", "resume", id)
+	eventually(t, "both go on", func() bool {
+		return b.soap(lookupXML(message(3))).status == 200 && a.soap(lookupXML(message(3))).status == 200
+	})
+
+	// Without the store nothing with a limit is sent; the rest goes on under what is known.
+	before := len(v.requests())
+	way.set(true)
+	a.soap(refundXML(message(200), "1")).want(t, 503, "maybe-sent", "state-unavailable")
+	a.soap(lookupXML(message(4))).want(t, 200, "answered", "")
+	v.expect(t, before+1)
+	eventually(t, "the log says so", func() bool { return strings.Contains(a.log.String(), "the state cannot be read") })
+	way.set(false)
+	eventually(t, "the log says that it is over", func() bool { return strings.Contains(a.log.String(), "the state can be read again") })
+	a.soap(refundXML(message(200), "1")).want(t, 403, "refused", "daily-limit")
+}
+
+// A spec from a file is applied at the start, once for the same content, and the API does not change it.
+func TestSpecFromFile(t *testing.T) {
+	w := newWorld(t)
+	w.shop()
+	p := w.controller(options{spec: w.shopSpec(10, "")})
+	p.post(shopHost, "/refunds", `{"amount":10}`).want(t, 200, "answered", "")
+	next := w.file("next.yaml", w.shopSpec(99, ""))
+	p.fails("from a file", "deployer", "apply", "-f", next, "--if-revision", "1")
+	p.fails("from a file", "deployer", "rollback", "--to", "1", "--if-revision", "1")
+	p.ok("deployer", "plan", "-f", next)
+	p.ok("operator", "pause", "--upstream", "shop", "--reason", "incident")
+	p.stop()
+
+	p = w.controller(options{addr: p.addr, manage: p.manage, spec: w.shopSpec(10, "")})
+	if list := p.ok("viewer", "revisions"); strings.Count(list, `"hash"`) != 1 {
+		t.Errorf("the same spec again made a revision:\n%s", list)
+	}
+	p.stop()
+	p = w.controller(options{addr: p.addr, manage: p.manage, spec: w.shopSpec(99, "")})
+	p.post(shopHost, "/refunds", `{"amount":50}`).refused(t, "suspended")
+	if audit := p.ok("auditor", "audit"); strings.Count(audit, `"bootstrap"`) != 2 {
+		t.Errorf("the audit:\n%s", audit)
+	}
+	p.stop()
+
+	w.file("posel.managed.yaml", strings.Replace(w.shopSpec(10, ""), "module: bearer", "module: bearerr", 1))
+	for _, command := range []string{"check", "run"} {
+		if out, err := exec.Command(program, command, "--config", w.path("posel.yaml")).CombinedOutput(); err == nil || !strings.Contains(string(out), "bearerr") {
+			t.Errorf("%s with a spec that does not run: %v %s", command, err, out)
+		}
+	}
+}

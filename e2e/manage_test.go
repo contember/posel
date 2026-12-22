@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"cmp"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -17,18 +18,26 @@ const people = "spiffe://example.org/people/"
 
 // controller starts a managed instance; the state survives a restart with the same name.
 func (w *world) controller(o options) *posel {
+	o.name = cmp.Or(o.name, "posel")
 	if o.manage == "" {
 		o.manage = freeAddress()
+	}
+	if o.state == "" {
+		o.state = "{file: '" + w.path("state.db") + "'}"
+	}
+	managed := ""
+	if o.spec != "" {
+		managed, o.spec = "spec: "+w.file(o.name+".managed.yaml", o.spec)+"\n", ""
 	}
 	o.management = fmt.Sprintf(`listen: %s
 tls: {certificate: 'file://posel#certificate', key: 'file://posel#key', clientCa: 'file://admins'}
 state: %s
-roles:
+%sroles:
   %sviewer: [viewer]
   %soperator: [viewer, operator]
   %sdeployer: [viewer, deployer]
   %sauditor: [auditor]
-`, o.manage, w.path("state.db"), people, people, people, people)
+`, o.manage, o.state, managed, people, people, people, people)
 	return w.start(o)
 }
 

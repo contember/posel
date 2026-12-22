@@ -38,7 +38,7 @@ Every answer of Posel has `X-Posel-Result`:
 ## Two files
 
 - The **bootstrap** belongs to the operator: ports, certificates, secret stores and the hosts and address ranges that may be called at all. It is read once, at the start.
-- The **spec** belongs to the deployer: trusts, principals, upstreams and grants. It names secrets by reference, such as `file://mail` or `aws://app/mail#key`, and never holds a value. An instance takes it from a file named in the bootstrap or, with management on, from the management API.
+- The **spec** belongs to the deployer: trusts, principals, upstreams and grants. It names secrets by reference, such as `file://mail` or `aws://app/mail#key`, and never holds a value. An instance takes it from a file named in the bootstrap or, with management on, from the management API. With `management.spec` it does both: the file is applied at the start, as a revision of its own unless it is already the active one, and the API then only shows and plans. When instances start with different files, the last one to start wins.
 
 Unknown fields, modules and secret stores are errors in both. So is everything that two readers could take differently: a key without a value, an empty `in`, `fields` or `allowedHosts`, a `maxBody` or `answerTimeout` of zero, a number in other than plain decimal form, anchors and aliases.
 
@@ -54,7 +54,7 @@ The server's own certificate comes from the same stores, and each new connection
 
 Management has its own port and lets in only client certificates of its CA. The certificate is checked again for every request, as no connection is kept. The bootstrap gives roles to the URI in the certificate: `viewer`, `operator` (suspensions, refresh), `deployer` (specs) and `auditor`.
 
-Revisions, suspensions and the audit are in one file. One process can have it open, so a managed Posel is one instance.
+Revisions, suspensions, the audit and the totals of daily limits are in one place, the `state`. It is a file for one instance, or a DynamoDB table for several.
 
 - An apply names the revision it was planned against. If another one is active, it fails.
 - A rollback applies an old spec as a new revision.
@@ -65,6 +65,22 @@ Revisions, suspensions and the audit are in one file. One process can have it op
 - A suspension also cuts running calls. One the vendor may already have ends as `maybe-sent`; an answer that has begun is broken off. It is confirmed when none of those calls can still begin at a vendor, or after 2 seconds. A vendor that answers before it has taken the whole request may get a little more of that one.
 - `refresh` fails when any of the secrets could not be read. The last value stays in use.
 - `audit` and `revisions` list the newest first, 100 at a time; `--before` continues.
+
+## Several instances
+
+Instances that name the same DynamoDB table act as one. A change made at any of them is stored in one transaction with its audit record, and is refused or made anew when another instance was faster. Each looks for the changes of the others every `refresh` of the state, 5 seconds by default.
+
+```yaml
+state: {dynamodb: {table: posel, region: eu-central-1}, refresh: 5s}
+```
+
+- A suspension holds at once at the instance that took it. The others cut their calls when they next look. A call with a daily limit is the exception: the reservation is refused anywhere as soon as the suspension is stored.
+- In the same way, another instance may judge a call by the revision before for up to one `refresh`.
+- An instance that cannot run a new revision, such as an older binary during an upgrade, goes on with the last one it could and logs an error. One that starts then takes no traffic.
+- Without the table an instance goes on under the last rules and suspensions it knows, however old, and logs an error. Calls with a daily limit are not sent. If one instance alone loses the table, it does not learn of a suspension, so watch for that error.
+- The clocks of the instances must agree. They decide the day of a limit and the end of a suspension.
+
+The table has a string partition key `pk` and a string sort key `sk`. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below.
 
 ## Daily limits
 
@@ -113,9 +129,9 @@ The vendor's proof of a refusal is what a module can verify, or a status the ups
 
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 
-When the state file cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
+When the state cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
 
-The state file holds the totals and the operations that were sent. Posel does not start when a total is damaged or is not the sum of its reservations. It cannot tell that a file is an old copy or a new one: with those, today's total and the sent operations since the copy are forgotten. Stop the grants with a limit before you restore one, and check the day at the vendor. A start with an empty file logs a warning.
+The state holds the totals and the operations that were sent. With a file, Posel does not start when a total is damaged or is not the sum of its reservations. It cannot tell that a state is an old copy or a new one: with those, today's total and the sent operations since the copy are forgotten. Stop the grants with a limit before you restore one, and check the day at the vendor. A start with an empty state logs a warning.
 
 ## GP webpay
 

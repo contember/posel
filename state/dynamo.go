@@ -1,0 +1,589 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/contember/posel/core"
+)
+
+// DynamoDB is the store of several instances. Its table has a string partition key `pk` and a string sort key `sk`.
+type DynamoDB struct {
+	Table  string `json:"table"`
+	Region string `json:"region"`
+	// Endpoint replaces the service's address, for tests.
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// Dynamo keeps each kind of record under its own partition key. What two writers could fight over has a number that
+// each of them expects to be unchanged.
+type Dynamo struct {
+	client *dynamodb.Client
+	table  *string
+}
+
+// OpenDynamo reads once, so a missing table or a missing right shows at the start.
+func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.Region))
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	s := &Dynamo{table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+		if c.Endpoint != "" {
+			o.BaseEndpoint = aws.String(c.Endpoint)
+		}
+	})}
+	if _, err := s.Active(ctx); err != nil {
+		return nil, fmt.Errorf("state in table %s: %w", c.Table, err)
+	}
+	return s, nil
+}
+
+type item = map[string]types.AttributeValue
+
+const (
+	pkMeta        = "meta"
+	skActive      = "active"
+	skSuspensions = "suspensions"
+	skAudit       = "audit"
+	pkRevision    = "revision"
+	pkSpec        = "spec"
+	pkAudit       = "audit"
+	pkReservation = "reservation"
+	pkDay         = "day/"
+	skTotal       = "total/"
+	skTaken       = "taken/"
+)
+
+func text(s string) types.AttributeValue { return &types.AttributeValueMemberS{Value: s} }
+
+func whole(n int64) types.AttributeValue {
+	return &types.AttributeValueMemberN{Value: strconv.FormatInt(n, 10)}
+}
+
+func key(pk, sk string) item { return item{"pk": text(pk), "sk": text(sk)} }
+
+// order makes numbers sort as text.
+func order(n uint64) string { return fmt.Sprintf("%020d", n) }
+
+func record(pk, sk string, v any) (item, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	i := key(pk, sk)
+	i["record"] = text(string(raw))
+	return i, nil
+}
+
+func textOf(i item, name string) string {
+	if v, ok := i[name].(*types.AttributeValueMemberS); ok {
+		return v.Value
+	}
+	return ""
+}
+
+func wholeOf(i item, name string) (int64, error) {
+	if i == nil {
+		return 0, nil
+	}
+	v, ok := i[name].(*types.AttributeValueMemberN)
+	if !ok {
+		return 0, errDamaged
+	}
+	n, err := strconv.ParseInt(v.Value, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errDamaged
+	}
+	return n, nil
+}
+
+func read[T any](i item) (*T, error) {
+	if i == nil {
+		return nil, nil
+	}
+	v := new(T)
+	return v, json.Unmarshal([]byte(textOf(i, "record")), v)
+}
+
+func (s *Dynamo) get(ctx context.Context, pk, sk string) (item, error) {
+	out, err := s.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: s.table, Key: key(pk, sk), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return nil, err
+	}
+	return out.Item, nil
+}
+
+// number is a counter in the meta records, 0 before its first change.
+func (s *Dynamo) number(ctx context.Context, name string) (int64, error) {
+	i, err := s.get(ctx, pkMeta, name)
+	if err != nil {
+		return 0, err
+	}
+	return wholeOf(i, "number")
+}
+
+func (s *Dynamo) query(ctx context.Context, in *dynamodb.QueryInput, limit int, use func(item) error) error {
+	in.TableName, in.ConsistentRead = s.table, aws.Bool(true)
+	for n := 0; ; {
+		out, err := s.client.Query(ctx, in)
+		if err != nil {
+			return err
+		}
+		for _, i := range out.Items {
+			if n == limit && limit > 0 {
+				return nil
+			}
+			if err := use(i); err != nil {
+				return err
+			}
+			n++
+		}
+		if in.ExclusiveStartKey = out.LastEvaluatedKey; in.ExclusiveStartKey == nil {
+			return nil
+		}
+	}
+}
+
+// step is one write of a transaction and the error to give when its condition does not hold.
+type step struct {
+	write types.TransactWriteItem
+	fails error
+}
+
+// errAgain means that somebody else was faster and the change has to be made anew from what is there now.
+var errAgain = errors.New("changed meanwhile")
+
+func (s *Dynamo) put(i item, condition string, values item, fails error) step {
+	p := &types.Put{TableName: s.table, Item: i}
+	if condition != "" {
+		p.ConditionExpression = aws.String(condition)
+	}
+	if len(values) > 0 {
+		p.ExpressionAttributeValues = values
+	}
+	return step{types.TransactWriteItem{Put: p}, fails}
+}
+
+// expect is a condition on a counter; 0 stands for one that is not there yet.
+func expect(n int64) (string, item) {
+	if n == 0 {
+		return "attribute_not_exists(pk)", nil
+	}
+	return "#n = :expected", item{":expected": whole(n)}
+}
+
+// raise moves a counter from the number it is expected to have to the next one.
+func (s *Dynamo) raise(name string, from int64, more item, fails error) step {
+	i := key(pkMeta, name)
+	i["number"] = whole(from + 1)
+	for k, v := range more {
+		i[k] = v
+	}
+	condition, values := expect(from)
+	p := s.put(i, condition, values, fails)
+	if from > 0 {
+		p.write.Put.ExpressionAttributeNames = map[string]string{"#n": "number"}
+	}
+	return p
+}
+
+// unchanged only looks at a counter.
+func (s *Dynamo) unchanged(name string, from int64, fails error) step {
+	c := &types.ConditionCheck{TableName: s.table, Key: key(pkMeta, name)}
+	condition, values := expect(from)
+	if c.ConditionExpression = aws.String(condition); from > 0 {
+		c.ExpressionAttributeValues, c.ExpressionAttributeNames = values, map[string]string{"#n": "number"}
+	}
+	return step{types.TransactWriteItem{ConditionCheck: c}, fails}
+}
+
+// commit writes all or nothing. The first step whose condition does not hold says why nothing was written.
+func (s *Dynamo) commit(ctx context.Context, steps ...step) error {
+	in := &dynamodb.TransactWriteItemsInput{}
+	for _, x := range steps {
+		in.TransactItems = append(in.TransactItems, x.write)
+	}
+	_, err := s.client.TransactWriteItems(ctx, in)
+	var cancelled *types.TransactionCanceledException
+	if !errors.As(err, &cancelled) || len(cancelled.CancellationReasons) != len(steps) {
+		return err
+	}
+	again := false
+	for n, r := range cancelled.CancellationReasons {
+		switch aws.ToString(r.Code) {
+		case "ConditionalCheckFailed":
+			return steps[n].fails
+		case "TransactionConflict", "ProvisionedThroughputExceeded", "ThrottlingError":
+			again = true
+		}
+	}
+	if again {
+		return errAgain
+	}
+	return err
+}
+
+// retry makes a change anew until nobody interferes or the caller's time is up.
+func retry(ctx context.Context, change func() error) error {
+	for wait := 5 * time.Millisecond; ; wait = min(2*wait, 200*time.Millisecond) {
+		err := change()
+		if !errors.Is(err, errAgain) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(rand.N(wait) + time.Millisecond):
+		}
+	}
+}
+
+// audited commits a change together with its audit record.
+func (s *Dynamo) audited(ctx context.Context, r AuditRecord, steps ...step) error {
+	last, err := s.number(ctx, skAudit)
+	if err != nil {
+		return err
+	}
+	r.Seq, r.At = uint64(last)+1, time.Now().UTC()
+	i, err := record(pkAudit, order(r.Seq), r)
+	if err != nil {
+		return err
+	}
+	return s.commit(ctx, append(steps, s.raise(skAudit, last, nil, errAgain), s.put(i, "attribute_not_exists(pk)", nil, errAgain))...)
+}
+
+func (s *Dynamo) Audit(ctx context.Context, r AuditRecord) error {
+	return retry(ctx, func() error { return s.audited(ctx, r) })
+}
+
+func (s *Dynamo) Active(ctx context.Context) (*Revision, error) {
+	n, err := s.number(ctx, skActive)
+	if err != nil || n == 0 {
+		return nil, err
+	}
+	return s.Revision(ctx, int(n))
+}
+
+func (s *Dynamo) Revision(ctx context.Context, n int) (*Revision, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	i, err := s.get(ctx, pkRevision, order(uint64(n)))
+	if err != nil {
+		return nil, err
+	}
+	r, err := read[Revision](i)
+	if err != nil || r == nil {
+		return nil, err
+	}
+	// Beside it, so a list of revisions does not read all specs.
+	if i, err = s.get(ctx, pkSpec, order(uint64(n))); err != nil {
+		return nil, err
+	}
+	r.Spec = json.RawMessage(textOf(i, "record"))
+	return r, nil
+}
+
+func (s *Dynamo) Put(ctx context.Context, c Change) (*Revision, error) {
+	r := c.revision()
+	head, err := record(pkRevision, order(uint64(r.ID)), r)
+	if err != nil {
+		return nil, err
+	}
+	body := key(pkSpec, order(uint64(r.ID)))
+	body["record"] = text(string(c.Spec.Canonical()))
+	return r, retry(ctx, func() error {
+		suspensions := s.unchanged(skSuspensions, c.Version, core.ErrSuspensionsChanged)
+		if len(c.Suspensions) > 0 {
+			var version int64
+			suspensions, version, err = s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
+				for _, x := range c.Suspensions {
+					list = append(without(list, x.ID), x)
+				}
+				return list, nil
+			})
+			if err != nil {
+				return err
+			}
+			if version != c.Version {
+				return core.ErrSuspensionsChanged
+			}
+		}
+		return s.audited(ctx, c.audit(), s.raise(skActive, int64(c.Expected), nil, ErrConflict), suspensions, s.put(head, "", nil, nil), s.put(body, "", nil, nil))
+	})
+}
+
+func list[T any](ctx context.Context, s *Dynamo, pk string, p Page) ([]T, error) {
+	in := &dynamodb.QueryInput{
+		KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pk)},
+		ScanIndexForward: aws.Bool(false), Limit: aws.Int32(int32(p.Limit)),
+	}
+	if p.Before > 0 {
+		in.KeyConditionExpression = aws.String("pk = :pk AND sk < :before")
+		in.ExpressionAttributeValues[":before"] = text(order(p.Before))
+	}
+	out := []T{}
+	return out, s.query(ctx, in, p.Limit, func(i item) error {
+		v, err := read[T](i)
+		if err == nil {
+			out = append(out, *v)
+		}
+		return err
+	})
+}
+
+func (s *Dynamo) Revisions(ctx context.Context, p Page) ([]Revision, error) {
+	return list[Revision](ctx, s, pkRevision, p)
+}
+
+func (s *Dynamo) AuditLog(ctx context.Context, p Page) ([]AuditRecord, error) {
+	return list[AuditRecord](ctx, s, pkAudit, p)
+}
+
+// Suspensions are one record with their version, so nobody reads a list of one version and the number of another.
+func (s *Dynamo) Suspensions(ctx context.Context) ([]core.Suspension, int64, error) {
+	i, err := s.get(ctx, pkMeta, skSuspensions)
+	if err != nil {
+		return nil, 0, err
+	}
+	version, err := wholeOf(i, "number")
+	if err != nil {
+		return nil, 0, err
+	}
+	list := []core.Suspension{}
+	if i != nil {
+		err := core.DecodeJSON([]byte(textOf(i, "record")), &list)
+		if err := understood(err, list...); err != nil {
+			return nil, 0, err
+		}
+	}
+	return slices.DeleteFunc(list, func(x core.Suspension) bool { return x.Expired() }), version, nil
+}
+
+func without(list []core.Suspension, id string) []core.Suspension {
+	return slices.DeleteFunc(list, func(x core.Suspension) bool { return x.ID == id })
+}
+
+// changeSuspensions also drops those that have ended, since Suspensions leaves them out; the audit still has them.
+func (s *Dynamo) changeSuspensions(ctx context.Context, change func([]core.Suspension) ([]core.Suspension, error)) (_ step, version int64, _ error) {
+	list, version, err := s.Suspensions(ctx)
+	if err != nil {
+		return step{}, 0, err
+	}
+	if list, err = change(list); err != nil {
+		return step{}, 0, err
+	}
+	i, err := record("", "", list)
+	if err != nil {
+		return step{}, 0, err
+	}
+	return s.raise(skSuspensions, version, item{"record": i["record"]}, errAgain), version, nil
+}
+
+func (s *Dynamo) Suspend(ctx context.Context, x core.Suspension, revision int) error {
+	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason}
+	return retry(ctx, func() error {
+		change, _, err := s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
+			return append(without(list, x.ID), x), nil
+		})
+		if err != nil {
+			return err
+		}
+		return s.audited(ctx, r, s.unchanged(skActive, int64(revision), ErrConflict), change)
+	})
+}
+
+func (s *Dynamo) Resume(ctx context.Context, id, by string) error {
+	return retry(ctx, func() error {
+		change, _, err := s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
+			had := len(list)
+			if list = without(list, id); len(list) == had {
+				return nil, ErrNotFound
+			}
+			return list, nil
+		})
+		if err != nil {
+			return err
+		}
+		return s.audited(ctx, AuditRecord{Actor: by, Action: "resume", Target: id, Result: "ok"}, change)
+	})
+}
+
+// held is a reservation with what the conditions look at beside it.
+func held(r *Reservation) (item, error) {
+	i, err := record(pkReservation, r.ID, r)
+	if err != nil {
+		return nil, err
+	}
+	i["attempt"] = text(r.Attempt)
+	if r.Held {
+		i["held"] = text("yes")
+	}
+	if r.ReleasedBy != "" {
+		i["released"] = text("yes")
+	}
+	return i, nil
+}
+
+// total changes a day's sum.
+func (s *Dynamo) total(r *core.Reservation, amount int64, condition string, values item, fails error) step {
+	u := &types.Update{
+		TableName: s.table, Key: key(pkDay+r.Day, skTotal+r.Counter), UpdateExpression: aws.String("ADD taken :amount"),
+		ExpressionAttributeValues: item{":amount": whole(amount)},
+	}
+	for k, v := range values {
+		u.ExpressionAttributeValues[k] = v
+	}
+	if condition != "" {
+		u.ConditionExpression = aws.String(condition)
+	}
+	return step{types.TransactWriteItem{Update: u}, fails}
+}
+
+func (s *Dynamo) Reserve(ctx context.Context, r core.Reservation, limit, suspensions int64) error {
+	if r.Amount <= 0 || r.Amount > limit {
+		return core.ErrOverLimit
+	}
+	i, err := held(&Reservation{Reservation: r, Held: true})
+	if err != nil {
+		return err
+	}
+	return retry(ctx, func() error {
+		err := s.commit(ctx,
+			s.unchanged(skSuspensions, suspensions, core.ErrSuspensionsChanged),
+			s.put(i, "attribute_not_exists(held) AND attribute_not_exists(released)", nil, core.ErrHeld),
+			s.total(&r, r.Amount, "attribute_not_exists(pk) OR taken BETWEEN :zero AND :room", item{":zero": whole(0), ":room": whole(limit - r.Amount)}, core.ErrOverLimit),
+			// The day's list. A reservation that moves to another day stays in the old list, and Limits leaves it out.
+			s.put(key(pkDay+r.Day, skTaken+r.ID), "", nil, nil),
+		)
+		if errors.Is(err, core.ErrHeld) || errors.Is(err, core.ErrSuspensionsChanged) {
+			// It may be this very attempt, whose answer was lost.
+			if old, failed := s.reservation(ctx, r.ID); failed != nil || old != nil && old.Held && old.Attempt == r.Attempt {
+				return failed
+			}
+		}
+		return err
+	})
+}
+
+func (s *Dynamo) reservation(ctx context.Context, id string) (*Reservation, error) {
+	i, err := s.get(ctx, pkReservation, id)
+	if err != nil {
+		return nil, err
+	}
+	return read[Reservation](i)
+}
+
+// replace writes a reservation that the same attempt still holds.
+func (s *Dynamo) replace(i item, attempt string) step {
+	return s.put(i, "attribute_exists(held) AND attempt = :attempt", item{":attempt": text(attempt)}, errAgain)
+}
+
+// free takes a held reservation out of its day's total, if the same attempt still holds it.
+func (s *Dynamo) free(r *Reservation) ([]step, error) {
+	r.Held = false
+	i, err := held(r)
+	if err != nil {
+		return nil, err
+	}
+	return []step{
+		s.replace(i, r.Attempt),
+		s.total(&r.Reservation, -r.Amount, "taken >= :least", item{":least": whole(r.Amount)}, errDamaged),
+	}, nil
+}
+
+func (s *Dynamo) Settle(ctx context.Context, id, attempt string, o core.Outcome) error {
+	return retry(ctx, func() error {
+		r, err := s.reservation(ctx, id)
+		if err != nil || r == nil || !r.Held || r.Attempt != attempt {
+			return err
+		}
+		r.Outcome = o
+		if o == core.NotDone {
+			steps, err := s.free(r)
+			if err != nil {
+				return err
+			}
+			return s.commit(ctx, steps...)
+		}
+		i, err := held(r)
+		if err != nil {
+			return err
+		}
+		return s.commit(ctx, s.replace(i, attempt))
+	})
+}
+
+func (s *Dynamo) Earlier(ctx context.Context, id, attempt string) (bool, error) {
+	r, err := s.reservation(ctx, id)
+	return r != nil && r.Attempt != attempt && (r.Held || r.ReleasedBy != ""), err
+}
+
+func (s *Dynamo) Release(ctx context.Context, id, attempt, by, reason string) error {
+	return retry(ctx, func() error {
+		r, err := s.reservation(ctx, id)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return ErrNotFound
+		}
+		if err := r.releasable(attempt, time.Now()); err != nil {
+			return err
+		}
+		r.ReleasedBy, r.Reason = by, reason
+		steps, err := s.free(r)
+		if err != nil {
+			return err
+		}
+		return s.audited(ctx, AuditRecord{Actor: by, Action: "release", Target: ReleaseTarget(id, attempt), Result: "ok", Reason: reason}, steps...)
+	})
+}
+
+func (s *Dynamo) Limits(ctx context.Context, day string) (*Limits, error) {
+	out := &Limits{Totals: map[string]int64{}, Reservations: []Reservation{}}
+	in := &dynamodb.QueryInput{KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pkDay + day)}}
+	var taken []string
+	err := s.query(ctx, in, 0, func(i item) error {
+		sk := textOf(i, "sk")
+		if counter, ok := strings.CutPrefix(sk, skTotal); ok {
+			sum, err := wholeOf(i, "taken")
+			out.Totals[counter] = sum
+			return err
+		}
+		if id, ok := strings.CutPrefix(sk, skTaken); ok {
+			taken = append(taken, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range taken {
+		r, err := s.reservation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if r != nil && r.Day == day {
+			out.Reservations = append(out.Reservations, *r)
+		}
+	}
+	return out, nil
+}
+
+func (s *Dynamo) Close() error { return nil }
+
+var _ Store = (*Dynamo)(nil)

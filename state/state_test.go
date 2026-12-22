@@ -3,14 +3,21 @@ package state
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"go.etcd.io/bbolt"
 
 	"github.com/contember/posel/core"
@@ -64,6 +71,82 @@ func TestDamagedFile(t *testing.T) {
 			t.Errorf("%s: nobody noticed", name)
 		}
 		_ = s.Close()
+	}
+}
+
+// testTable makes a table in the local DynamoDB, whose address is in the variable.
+func testTable(t *testing.T) *Dynamo {
+	endpoint := os.Getenv("POSEL_TEST_DYNAMODB")
+	if endpoint == "" {
+		t.Skip("POSEL_TEST_DYNAMODB is not set")
+	}
+	c := DynamoDB{Table: "posel-" + rand.Text(), Region: "eu-central-1", Endpoint: endpoint}
+	db := dynamodb.New(dynamodb.Options{Region: c.Region, BaseEndpoint: &endpoint, Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")})
+	_, err := db.CreateTable(t.Context(), &dynamodb.CreateTableInput{
+		TableName: &c.Table, BillingMode: types.BillingModePayPerRequest,
+		AttributeDefinitions: []types.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: "S"}, {AttributeName: aws.String("sk"), AttributeType: "S"}},
+		KeySchema:            []types.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: "HASH"}, {AttributeName: aws.String("sk"), KeyType: "RANGE"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	s, err := OpenDynamo(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Table = "missing"
+	if _, err := OpenDynamo(t.Context(), c); err == nil {
+		t.Error("a missing table did not show")
+	}
+	return s
+}
+
+func TestDynamo(t *testing.T) { suite(t, func(t *testing.T) Store { return testTable(t) }) }
+
+// What is not a number or not a known suspension is an error and never zero or nothing.
+func TestDamagedTable(t *testing.T) {
+	s := testTable(t)
+	ctx := t.Context()
+	put := func(i item, more item) {
+		t.Helper()
+		maps.Copy(i, more)
+		if _, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, more := range map[string]item{
+		"no version": {"record": text("[]")},
+		"no forms":   {"number": whole(1), "record": text(`[{"id":"x","kind":"upstream","target":"shop"}]`)},
+		"new field":  {"number": whole(1), "record": text(`[{"id":"x","kind":"upstream","target":"shop","forms":[{"name":"shop"}],"scope":"x"}]`)},
+	} {
+		put(key(pkMeta, skSuspensions), more)
+		if list, _, err := s.Suspensions(ctx); err == nil {
+			t.Errorf("suspensions with %s: %v", name, list)
+		}
+	}
+	put(key(pkMeta, skSuspensions), item{"number": whole(1), "record": text("[]")})
+
+	r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100}
+	if err := s.Reserve(ctx, r, 100, 1); err != nil {
+		t.Fatal(err)
+	}
+	put(key(pkDay+r.Day, skTotal+r.Counter), item{"taken": whole(99)})
+	if err := s.Settle(ctx, "a", "1", core.NotDone); !errors.Is(err, errDamaged) {
+		t.Errorf("a total went below zero: %v", err)
+	}
+	put(key(pkDay+r.Day, skTotal+r.Counter), nil)
+	if l, err := s.Limits(ctx, r.Day); err == nil {
+		t.Errorf("a total without a number: %+v", l)
+	}
+	r.ID = "b"
+	if err := s.Reserve(ctx, r, 100, 1); err == nil {
+		t.Error("a damaged total opened the limit anew")
+	}
+	put(key(pkMeta, skActive), nil)
+	if r, err := s.Active(ctx); err == nil {
+		t.Errorf("an active revision without a number: %+v", r)
 	}
 }
 
@@ -228,7 +311,7 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 
 	t.Run("a reservation knows the suspensions", func(t *testing.T) {
 		s := open(t)
-		is(t, "suspend", s.Suspend(ctx, core.Suspension{ID: "x", Kind: "upstream", Target: "shop", Forms: []core.Form{{Name: "shop"}}, By: "alice"}), nil)
+		is(t, "suspend", s.Suspend(ctx, core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "alice", Forms: []core.Form{{Name: "shop"}}}, 0), nil)
 		is(t, "judged before the stop", s.Reserve(ctx, refund("a", "1", 1), 100, 0), core.ErrSuspensionsChanged)
 		list, version, err := s.Suspensions(ctx)
 		is(t, "suspensions", err, nil)
@@ -266,6 +349,26 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		}
 	})
 
+	t.Run("changes at once", func(t *testing.T) {
+		s := open(t)
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Go(func() {
+				x := core.Suspension{ID: fmt.Sprint(i), Kind: "upstream", Target: "shop", By: "alice", Forms: []core.Form{{Name: "shop"}}}
+				is(t, "suspend", s.Suspend(ctx, x, 0), nil)
+				is(t, "audit", s.Audit(ctx, AuditRecord{Actor: "bob"}), nil)
+			})
+		}
+		wg.Wait()
+		list, version, err := s.Suspensions(ctx)
+		if err != nil || len(list) != 20 || version != 20 {
+			t.Errorf("%d suspensions, version %d, %v", len(list), version, err)
+		}
+		if log, err := s.AuditLog(ctx, Page{Limit: 100}); err != nil || len(log) != 40 || log[0].Seq != 40 {
+			t.Errorf("%d records, %v", len(log), err)
+		}
+	})
+
 	t.Run("revisions", func(t *testing.T) {
 		s := open(t)
 		spec, err := core.ParseSpec([]byte("apiVersion: posel/v1"))
@@ -274,11 +377,11 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		if is(t, "active", err, nil); r != nil {
 			t.Errorf("active %+v before the first apply", r)
 		}
-		_, err = s.Put(ctx, spec, nil, 0, "alice", 0)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 0, By: "alice"})
 		is(t, "put", err, nil)
-		_, err = s.Put(ctx, spec, nil, 0, "bob", 0)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 0, By: "bob"})
 		is(t, "put against an old one", err, ErrConflict)
-		_, err = s.Put(ctx, spec, nil, 1, "bob", 1)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 1, By: "bob", RollbackOf: 1})
 		is(t, "rollback", err, nil)
 		if r, err = s.Active(ctx); err != nil || r.ID != 2 || r.RollbackOf != 1 || r.Hash != spec.Hash() || len(r.Spec) == 0 {
 			t.Errorf("active %+v %v", r, err)
@@ -301,23 +404,28 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		spec, err := core.ParseSpec([]byte("apiVersion: posel/v1"))
 		is(t, "spec", err, nil)
 		x := core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "alice", Forms: []core.Form{{Name: "shop"}}}
-		is(t, "suspend", s.Suspend(ctx, x), nil)
+		is(t, "suspend", s.Suspend(ctx, x, 0), nil)
 		_, before, err := s.Suspensions(ctx)
 		is(t, "suspensions", err, nil)
 		x.Forms = append(x.Forms, core.Form{Name: "store"})
-		_, err = s.Put(ctx, spec, []core.Suspension{x}, 5, "alice", 0)
+		_, err = s.Put(ctx, Change{Spec: spec, Suspensions: []core.Suspension{x}, Version: before, Expected: 5, By: "alice"})
 		is(t, "put against an old one", err, ErrConflict)
 		list, version, err := s.Suspensions(ctx)
 		if is(t, "suspensions", err, nil); version != before || len(list[0].Forms) != 1 {
 			t.Errorf("a refused apply changed %+v, version %d", list, version)
 		}
-		_, err = s.Put(ctx, spec, []core.Suspension{x}, 0, "alice", 0)
+		_, err = s.Put(ctx, Change{Spec: spec, Suspensions: []core.Suspension{x}, Version: before, Expected: 0, By: "alice"})
 		is(t, "put", err, nil)
 		list, version, err = s.Suspensions(ctx)
 		if is(t, "suspensions", err, nil); version == before || len(list) != 1 || len(list[0].Forms) != 2 {
 			t.Errorf("got %+v, version %d", list, version)
 		}
-		_, err = s.Put(ctx, spec, nil, 1, "alice", 0)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 1, Version: before, By: "alice"})
+		is(t, "put for older suspensions", err, core.ErrSuspensionsChanged)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 1, Version: before, Suspensions: []core.Suspension{x}, By: "alice"})
+		is(t, "put with suspensions made from older ones", err, core.ErrSuspensionsChanged)
+		is(t, "a stop that knows an older revision", s.Suspend(ctx, core.Suspension{ID: "y", Kind: "upstream", Target: "shop", By: "alice"}, 0), ErrConflict)
+		_, err = s.Put(ctx, Change{Spec: spec, Expected: 1, Version: version, By: "alice"})
 		is(t, "put", err, nil)
 		if _, same, _ := s.Suspensions(ctx); same != version {
 			t.Error("an apply that touched no suspension changed their version")
@@ -328,7 +436,7 @@ func suite(t *testing.T, open func(*testing.T) Store) {
 		s := open(t)
 		past := time.Now().Add(-time.Minute)
 		for n := range 250 {
-			is(t, "suspend", s.Suspend(ctx, core.Suspension{ID: fmt.Sprintf("s%03d", n), Kind: "upstream", Target: "shop", Forms: []core.Form{{Name: "shop"}}, By: "olga", Expires: &past}), nil)
+			is(t, "suspend", s.Suspend(ctx, core.Suspension{ID: fmt.Sprintf("s%03d", n), Kind: "upstream", Target: "shop", Forms: []core.Form{{Name: "shop"}}, By: "olga", Expires: &past}, 0), nil)
 		}
 		if list, _, err := s.Suspensions(ctx); err != nil || len(list) != 0 {
 			t.Errorf("%d in force, %v", len(list), err)

@@ -64,6 +64,16 @@ type explained struct {
 	core.Verdict
 }
 
+// changesSpec guards the routes that a spec from a file closes.
+func changesSpec(run func(c *Controller, r *http.Request, by string) (any, error)) func(c *Controller, r *http.Request, by string) (any, error) {
+	return func(c *Controller, r *http.Request, by string) (any, error) {
+		if c.fixed {
+			return nil, &problem{http.StatusConflict, "this instance takes its spec from a file named in the bootstrap"}
+		}
+		return run(c, r, by)
+	}
+}
+
 type route struct {
 	role string
 	run  func(c *Controller, r *http.Request, by string) (any, error)
@@ -145,7 +155,7 @@ var routes = map[string]route{
 		}
 		return out, nil
 	}},
-	"POST /v1/apply": {Deployer, func(c *Controller, r *http.Request, by string) (any, error) {
+	"POST /v1/apply": {Deployer, changesSpec(func(c *Controller, r *http.Request, by string) (any, error) {
 		var q applyRequest
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
@@ -158,8 +168,8 @@ var routes = map[string]route{
 			return nil, c.reject(r.Context(), state.AuditRecord{Actor: by, Action: "apply", Revision: *q.IfRevision, Result: "invalid"}, http.StatusUnprocessableEntity, err.Error())
 		}
 		return c.apply(r.Context(), spec, *q.IfRevision, by, 0)
-	}},
-	"POST /v1/rollback": {Deployer, func(c *Controller, r *http.Request, by string) (any, error) {
+	})},
+	"POST /v1/rollback": {Deployer, changesSpec(func(c *Controller, r *http.Request, by string) (any, error) {
 		var q rollbackRequest
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
@@ -182,7 +192,7 @@ var routes = map[string]route{
 			return nil, c.reject(r.Context(), rejected, http.StatusUnprocessableEntity, err.Error())
 		}
 		return c.apply(r.Context(), spec, *q.IfRevision, by, q.To)
-	}},
+	})},
 	"POST /v1/suspensions": {Operator, func(c *Controller, r *http.Request, by string) (any, error) {
 		var q suspendRequest
 		if err := readJSON(r, &q); err != nil {
