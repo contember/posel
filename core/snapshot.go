@@ -1,0 +1,196 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+// IdentitySource proves who calls. Its modules are of the kind `identity`.
+type IdentitySource interface {
+	// Identify returns the proven subject, or "" when the request carries no proof from this source. An error means
+	// that there is a proof and it is wrong.
+	Identify(r *http.Request) (string, error)
+}
+
+// Snapshot is one revision of the spec, built and ready. Requests hold on to the snapshot they started with.
+type Snapshot struct {
+	Revision int
+	Spec     *Spec
+
+	context   *Context
+	upstreams map[string]*builtUpstream
+	hosts     map[string]string
+	trusts    map[string]IdentitySource
+	owners    map[Identity]string
+	inUse     sync.WaitGroup
+}
+
+type builtUpstream struct {
+	*Upstream
+	format    BodyFormat
+	transport *transport
+}
+
+// build loads every module of the spec in a context of its own, so one snapshot can replace another while calls run.
+func (a *App) build(spec *Spec, revision int) (*Snapshot, error) {
+	s := &Snapshot{
+		Revision: revision, Spec: spec, context: &Context{App: a, Log: a.log},
+		upstreams: map[string]*builtUpstream{}, hosts: map[string]string{}, trusts: map[string]IdentitySource{}, owners: map[Identity]string{},
+	}
+	if err := s.load(); err != nil {
+		s.close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Snapshot) close() {
+	for _, u := range s.upstreams {
+		u.transport.close()
+	}
+	s.context.close()
+}
+
+func (s *Snapshot) load() error {
+	var errs []error
+	for _, name := range SortedKeys(s.Spec.Trust) {
+		source, err := load[IdentitySource](s.context, "identity", s.Spec.Trust[name])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("trust %s: %w", name, err))
+			continue
+		}
+		s.trusts[name] = source
+	}
+	for name, p := range s.Spec.Principals {
+		for _, identity := range p.Identities {
+			s.owners[identity] = name
+		}
+	}
+	for _, name := range SortedKeys(s.Spec.Upstreams) {
+		b := &builtUpstream{Upstream: s.Spec.Upstreams[name]}
+		if err := b.load(s.context); err != nil {
+			errs = append(errs, fmt.Errorf("upstream %s: %w", name, err))
+			continue
+		}
+		s.upstreams[name] = b
+		s.hosts[b.host()] = name
+	}
+	return errors.Join(errs...)
+}
+
+func (b *builtUpstream) load(ctx *Context) (err error) {
+	if b.Body != nil {
+		if b.format, err = load[BodyFormat](ctx, "body", b.Body); err != nil {
+			return err
+		}
+	}
+	b.transport, err = newTransport(ctx, b.Upstream)
+	return err
+}
+
+// identify maps the proofs of a request to one principal. Two proofs of different principals are refused.
+func (s *Snapshot) identify(r *http.Request) (string, []Identity, *Failure) {
+	principal := ""
+	var proven []Identity
+	for _, name := range SortedKeys(s.trusts) {
+		subject, err := s.trusts[name].Identify(r)
+		if err != nil {
+			return "", nil, RefuseStatus("identity-invalid", http.StatusUnauthorized)
+		}
+		if subject == "" {
+			continue
+		}
+		who := Identity{Trust: name, Subject: subject}
+		owner, ok := s.owners[who]
+		if !ok {
+			return "", nil, RefuseStatus("identity-unknown", http.StatusUnauthorized)
+		}
+		if principal != "" && principal != owner {
+			return "", nil, RefuseStatus("identity-ambiguous", http.StatusUnauthorized)
+		}
+		principal, proven = owner, append(proven, who)
+	}
+	if principal == "" {
+		reason := "identity-missing"
+		if r.Header.Get("Authorization") != "" {
+			reason = "identity-invalid" // a proof that no trust knows
+		}
+		return "", nil, RefuseStatus(reason, http.StatusUnauthorized)
+	}
+	return principal, proven, nil
+}
+
+// decided describes a judged request to the brake, for explain.
+func (s *Snapshot) decided(q *Request, grant string) *Decision {
+	g := s.Spec.Grants[grant]
+	return &Decision{
+		Principal: q.Principal, Upstream: q.Upstream, Method: q.Method, Grant: grant,
+		origin: s.Spec.Upstreams[q.Upstream].Origin, identities: s.Spec.Principals[g.Principal].Identities, pattern: g.Path,
+	}
+}
+
+// Request is what the rules judge.
+type Request struct {
+	Principal, Upstream, Method string
+	Target                      *Target
+	// HasBody is known before the body is read.
+	HasBody bool
+}
+
+// Verdict of one grant. Detail names the field at fault and is only for explain: it may be the caller's text.
+type Verdict struct {
+	Grant  string `json:"grant,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Allowed is decided by the reason alone: a refusal names its grant too.
+func (v Verdict) Allowed() bool { return v.Reason == "" }
+
+// candidates are the grants that match everything known without the body, or the closest reason why there is none.
+func (s *Snapshot) candidates(q *Request) ([]string, Verdict) {
+	var out []string
+	miss := Verdict{Reason: "no-grant"}
+	for _, name := range SortedKeys(s.Spec.Grants) {
+		g := s.Spec.Grants[name]
+		if g.Principal != q.Principal || g.Upstream != q.Upstream || g.Method != q.Method || !g.matchPath(q.Target) {
+			continue
+		}
+		if field := g.Query.check(paramFields(q.Target.Query)); field != "" {
+			miss = Verdict{name, "query-refused", field}
+			continue
+		}
+		if q.HasBody && !g.judgesBody() {
+			miss = Verdict{name, "body-refused", ""}
+			continue
+		}
+		if !q.HasBody && g.judgesBody() {
+			miss = Verdict{name, "body-missing", ""}
+			continue
+		}
+		out = append(out, name)
+	}
+	return out, miss
+}
+
+func (g *Grant) judgesBody() bool { return g.Operation != "" || g.Fields != nil }
+
+// judgeBody picks the grant among the candidates once the body is read.
+func (s *Snapshot) judgeBody(names []string, doc *Document) Verdict {
+	miss := Verdict{Reason: "no-grant"}
+	for _, name := range names {
+		g := s.Spec.Grants[name]
+		if g.Operation != doc.Operation {
+			miss = Verdict{name, "operation-refused", doc.Operation}
+			continue
+		}
+		if field := g.Fields.check(doc.Fields); field != "" {
+			miss = Verdict{name, "field-refused", field}
+			continue
+		}
+		return Verdict{Grant: name}
+	}
+	return miss
+}

@@ -1,0 +1,229 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// transport is the last step of a call: it writes the vendor's request anew from the decision, adds the credentials
+// and sends it once.
+type transport struct {
+	app    *App
+	origin *url.URL
+	auths  []Auth
+	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
+	// unknown for no reason.
+	reads, writes *http.Transport
+}
+
+func newTransport(ctx *Context, u *Upstream) (*transport, error) {
+	if err := ctx.App.Network.CheckOrigin(u.Origin); err != nil {
+		return nil, err
+	}
+	origin, err := ParseOrigin(u.Origin)
+	if err != nil {
+		return nil, err
+	}
+	timeout := time.Duration(u.AnswerTimeout)
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	t := &transport{app: ctx.App, origin: origin, reads: ctx.App.Network.newTransport(true, timeout), writes: ctx.App.Network.newTransport(false, timeout)}
+	for _, raw := range u.Auth {
+		auth, err := load[Auth](ctx, "auth", raw)
+		if err != nil {
+			return nil, err
+		}
+		t.auths = append(t.auths, auth)
+	}
+	return t, nil
+}
+
+func (t *transport) close() { t.reads.CloseIdleConnections() }
+
+// passed are the caller's headers that reach a vendor. Some vendors choose the account, the operation or the method by
+// a header, and no rule would have judged it.
+var passed = map[string]bool{
+	"accept": true, "accept-language": true, "content-type": true, "content-language": true,
+	"idempotency-key": true, "if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
+	"range": true, "user-agent": true,
+}
+
+// foldHeader joins the spellings that servers behind a CGI-like interface cannot tell apart.
+func foldHeader(name string) string { return strings.ReplaceAll(strings.ToLower(name), "_", "-") }
+
+func (t *transport) outgoingHeader(in http.Header) http.Header {
+	owned := map[string]bool{}
+	for _, a := range t.auths {
+		for _, h := range a.Owns() {
+			owned[foldHeader(h)] = true
+		}
+	}
+	out := http.Header{}
+	for name, values := range in {
+		if passed[strings.ToLower(name)] && !owned[foldHeader(name)] {
+			out[name] = append([]string{}, values...)
+		}
+	}
+	// Go would name itself otherwise.
+	if out["User-Agent"] == nil {
+		out["User-Agent"] = []string{""}
+	}
+	// A compressed answer could carry a credential past the mask.
+	out.Set("Accept-Encoding", "identity")
+	return out
+}
+
+// send carries out the decision. The answer's body must be closed; its header is safe to pass on and its body is
+// masked.
+func (t *transport) send(ctx context.Context, d *Decision, header http.Header) (*http.Response, error) {
+	call := &Call{Decision: d, Header: t.outgoingHeader(header)}
+	for _, a := range t.auths {
+		if err := a.Apply(ctx, call); err != nil {
+			var f *Failure
+			if ctx.Err() != nil {
+				f = FailBeforeSend(CutReason(ctx))
+			} else if !errors.As(err, &f) {
+				f = FailBeforeSend("credential-unavailable")
+			}
+			return nil, f
+		}
+	}
+	// A slow secret may have taken a while; an operator's stop in the meantime still counts.
+	if f := t.app.brake.check(d); f != nil {
+		return nil, f
+	}
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
+
+	read := call.Method == http.MethodGet || call.Method == http.MethodHead
+	// Go repeats a request on a reused connection when its body is absent or replayable. A body that is neither nil
+	// nor http.NoBody and has no GetBody is documented to prevent that.
+	var body io.ReadCloser = io.NopCloser(onlyReader{bytes.NewReader(call.Body)})
+	if len(call.Body) == 0 && !read {
+		body = http.NoBody
+	}
+	out, err := http.NewRequestWithContext(ctx, call.Method, t.origin.String()+call.Target.Raw, nil)
+	if err != nil {
+		return nil, FailBeforeSend("internal")
+	}
+	out.Header, out.Body, out.ContentLength, out.GetBody = call.Header, body, int64(len(call.Body)), nil
+
+	connection := t.writes
+	if read {
+		connection = t.reads
+	}
+	call.sentAt = time.Now()
+	res, err := connection.RoundTrip(out)
+	call.answerMs = time.Since(call.sentAt).Milliseconds()
+	if err != nil {
+		return nil, classify(ctx, err, connected.Load())
+	}
+	return t.answer(call, res)
+}
+
+type onlyReader struct{ io.Reader }
+
+// classify needs only one fact to say "not sent": no connection was ever ready to carry the request.
+func classify(ctx context.Context, err error, connected bool) *Failure {
+	reason := "connection"
+	var timeout net.Error
+	var verify *tls.CertificateVerificationError
+	switch {
+	case ctx.Err() != nil:
+		reason = CutReason(ctx)
+	case errors.Is(err, errAddressRefused):
+		reason = "address-refused"
+	case errors.As(err, &verify):
+		reason = "vendor-certificate"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		reason = "timeout"
+	}
+	if connected {
+		return FailAfterSend(reason)
+	}
+	return FailBeforeSend(reason)
+}
+
+// dropped are the headers of one connection, not of the answer, and those a caller has no use for.
+var dropped = []string{
+	"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+	"Alt-Svc", "Set-Cookie",
+}
+
+func (t *transport) answer(call *Call, res *http.Response) (*http.Response, error) {
+	fail := func(reason string) (*http.Response, error) {
+		res.Body.Close()
+		return nil, FailAfterSend(reason)
+	}
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		return fail("unexpected-upgrade")
+	}
+	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
+		return fail("answer-encoded")
+	}
+	for _, line := range res.Header.Values("Connection") {
+		for name := range strings.SplitSeq(line, ",") {
+			res.Header.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range dropped {
+		res.Header.Del(name)
+	}
+	for name := range res.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-posel-") {
+			delete(res.Header, name)
+		}
+	}
+	patterns := maskPatterns(call.sensitive)
+	found := func() { call.masked = true }
+	for _, values := range res.Header {
+		for i, v := range values {
+			if b := []byte(v); maskBytes(b, patterns) {
+				found()
+				values[i] = string(b)
+			}
+		}
+	}
+	res.Body = newMaskReader(res.Body, patterns, found)
+	return res, nil
+}
+
+// deliver passes the answer on. An answer of unknown length may be a stream, so its parts go out as they come. One
+// that breaks off must not look complete, so the caller's connection breaks too.
+func deliver(w http.ResponseWriter, res *http.Response) {
+	defer res.Body.Close()
+	for name, values := range res.Header {
+		w.Header()[name] = values
+	}
+	w.Header().Set(HeaderResult, string(Answered))
+	w.WriteHeader(res.StatusCode)
+	out := io.Writer(w)
+	if res.ContentLength < 0 {
+		out = flushing{w}
+		_ = http.NewResponseController(w).Flush()
+	}
+	if _, err := io.Copy(out, onlyReader{res.Body}); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+type flushing struct{ http.ResponseWriter }
+
+func (f flushing) Write(p []byte) (int, error) {
+	n, err := f.ResponseWriter.Write(p)
+	if err == nil {
+		err = http.NewResponseController(f.ResponseWriter).Flush()
+	}
+	return n, err
+}

@@ -1,0 +1,25 @@
+# The deployer's file: posel apply -f examples/mail.yaml --if-revision 0
+# A mail API with a bearer key. The recipient is in the body, so the rule reads it.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  mail:
+    origin: https://mail.example.com
+    auth: [{module: bearer, token: "file://mail"}]
+    body: {module: json}
+    maxBody: 20971520
+grants:
+  send:
+    principal: web
+    upstream: mail
+    method: POST
+    path: /emails
+    fields:
+      from: {in: ["Shop <info@example.com>"]}
+      "to[]": {pattern: '[^@\s]+@example\.com'}
+      subject: {}
+      html: {}
+      attachments.**: {optional: true}

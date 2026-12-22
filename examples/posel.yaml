@@ -1,0 +1,19 @@
+# The operator's file: posel run --config examples/posel.yaml
+apiVersion: posel/v1
+kind: Bootstrap
+listen: 127.0.0.1:8443
+tls: {certificate: "file://server#certificate", key: "file://server#key"}
+gracePeriod: 20s
+providers:
+  # A directory with one file per secret. `aws_secrets_manager` with a `region` reads from AWS.
+  file: {module: file, root: /run/secrets/posel}
+secrets: {refresh: 1m, maxStaleness: 15m}
+network:
+  allowedHosts: ["*.example.com"]
+management:
+  listen: 127.0.0.1:8444
+  tls: {certificate: "file://server#certificate", key: "file://server#key", clientCa: "file://admins"}
+  state: /var/lib/posel/state.db
+  roles:
+    spiffe://example.org/people/alice: [viewer, operator, deployer]
+    spiffe://example.org/people/bob: [viewer, auditor]

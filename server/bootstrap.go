@@ -1,0 +1,88 @@
+// Package server is the process around the core: its settings, its listeners and its end.
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+
+	"github.com/contember/posel/core"
+)
+
+// Bootstrap is the operator's file, read once at the start. What changes at run time is in the spec.
+type Bootstrap struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	// Listen is the address for applications.
+	Listen   string     `json:"listen"`
+	TLS      KeyPair    `json:"tls"`
+	LogLevel slog.Level `json:"logLevel,omitempty"`
+	// GracePeriod is how long running calls may take to finish once the process is told to end.
+	GracePeriod core.Duration              `json:"gracePeriod,omitempty"`
+	Providers   map[string]json.RawMessage `json:"providers"`
+	Secrets     struct {
+		Refresh      core.Duration `json:"refresh,omitempty"`
+		MaxStaleness core.Duration `json:"maxStaleness,omitempty"`
+	} `json:"secrets,omitempty"`
+	Network *core.Network `json:"network,omitempty"`
+	// Spec is a file with the only spec of an instance without management.
+	Spec       string      `json:"spec,omitempty"`
+	Management *Management `json:"management,omitempty"`
+}
+
+// KeyPair is the server's own certificate and key, as references to secrets.
+type KeyPair struct {
+	Certificate string `json:"certificate"`
+	Key         string `json:"key"`
+}
+
+// Management is the second listener, for people and their tools.
+type Management struct {
+	Listen string        `json:"listen"`
+	TLS    ManagementTLS `json:"tls"`
+	// State is the file with revisions, suspensions and the audit.
+	State string `json:"state"`
+	// Roles maps the URI SAN of a client certificate to what its holder may do.
+	Roles map[string][]string `json:"roles"`
+}
+
+type ManagementTLS struct {
+	KeyPair
+	// ClientCA refers to the CA whose certificates are let in.
+	ClientCA string `json:"clientCa"`
+}
+
+// ReadBootstrap refuses unknown fields and incomplete settings.
+func ReadBootstrap(path string) (*Bootstrap, error) {
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var b Bootstrap
+	if err := core.DecodeYAML(doc, &b); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &b, b.check()
+}
+
+func (b *Bootstrap) check() error {
+	if b.APIVersion != core.APIVersion || b.Kind != "Bootstrap" {
+		return fmt.Errorf("apiVersion must be %q and kind Bootstrap", core.APIVersion)
+	}
+	if b.Listen == "" || b.TLS.Certificate == "" || b.TLS.Key == "" {
+		return errors.New("listen, tls.certificate and tls.key are required")
+	}
+	if b.GracePeriod < 0 || b.Secrets.Refresh < 0 || b.Secrets.MaxStaleness < 0 {
+		return errors.New("a duration is negative")
+	}
+	m := b.Management
+	if (b.Spec == "") == (m == nil) {
+		return errors.New("name either spec or management: a managed instance takes its spec from the management API")
+	}
+	if m != nil && (m.Listen == "" || m.TLS.Certificate == "" || m.TLS.Key == "" || m.TLS.ClientCA == "" || m.State == "") {
+		return errors.New("management: listen, tls.certificate, tls.key, tls.clientCa and state are required")
+	}
+	return nil
+}

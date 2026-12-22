@@ -1,0 +1,187 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/contember/posel/core"
+	"github.com/contember/posel/manage"
+)
+
+const (
+	defaultGrace = 20 * time.Second
+	// lastWords is for telling callers the outcome of the calls that did not finish in time.
+	lastWords = 2 * time.Second
+)
+
+func newApp(b *Bootstrap, logs io.Writer) (*core.App, *slog.Logger, error) {
+	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: b.LogLevel}))
+	app, err := core.New(core.Config{
+		Providers: b.Providers, Refresh: time.Duration(b.Secrets.Refresh), MaxStale: time.Duration(b.Secrets.MaxStaleness), Network: b.Network,
+	}, logger)
+	return app, logger, err
+}
+
+func readSpec(path string) (*core.Spec, error) {
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := core.ParseSpec(doc)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return spec, nil
+}
+
+// Check says whether an instance would start with these settings. It reads no secret and opens no port.
+func Check(b *Bootstrap, logs io.Writer) error {
+	app, _, err := newApp(b, logs)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	refs := []string{b.TLS.Certificate, b.TLS.Key}
+	if m := b.Management; m != nil {
+		refs = append(refs, m.TLS.Certificate, m.TLS.Key, m.TLS.ClientCA)
+	}
+	for _, ref := range refs {
+		if err := app.Secrets.Check(ref); err != nil {
+			return fmt.Errorf("tls: %w", err)
+		}
+	}
+	if b.Spec == "" {
+		return nil
+	}
+	spec, err := readSpec(b.Spec)
+	if err != nil {
+		return err
+	}
+	return app.Check(spec)
+}
+
+// Run serves until the context ends, then lets the running calls finish.
+func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
+	app, logger, err := newApp(b, logs)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+
+	failed := make(chan error, 2)
+	var management *listener
+	if m := b.Management; m != nil {
+		store, err := manage.OpenStore(m.State)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if e := store.Close(); err == nil {
+				err = e
+			}
+		}()
+		controller, err := manage.NewController(app, store, m.Roles, logger)
+		if err != nil {
+			return fmt.Errorf("management: %w", err)
+		}
+		// Before any port is open, so no call can slip past a stored suspension.
+		if err := controller.Restore(); err != nil {
+			return err
+		}
+		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger)
+		if err != nil {
+			return fmt.Errorf("management: %w", err)
+		}
+		defer management.close()
+	} else {
+		spec, err := readSpec(b.Spec)
+		if err != nil {
+			return err
+		}
+		if err := app.Activate(spec, 0); err != nil {
+			return err
+		}
+	}
+	proxy, err := listen(ctx, app, b.Listen, b.TLS, "", app, logger)
+	if err != nil {
+		return err
+	}
+	defer proxy.close()
+	for _, l := range []*listener{management, proxy} {
+		if l != nil {
+			go func() { failed <- l.server.Serve(l.socket) }()
+		}
+	}
+	logger.Info("listening", "address", b.Listen, "binary", core.Binary())
+
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	grace := time.Duration(b.GracePeriod)
+	if grace == 0 {
+		grace = defaultGrace
+	}
+	logger.Info("stopping", "grace", grace.String())
+	// Management goes last: an operator can still stop an integration while its calls finish.
+	if !proxy.finish(grace) {
+		logger.Warn("calls did not finish in time and were cut")
+		app.Stop()
+		proxy.finish(lastWords)
+	}
+	if management != nil {
+		management.finish(lastWords)
+	}
+	return nil
+}
+
+type listener struct {
+	server *http.Server
+	socket net.Listener
+	tls    *certificate
+}
+
+// listen opens a port once its certificate is there: an instance that cannot serve must not look started.
+func listen(ctx context.Context, app *core.App, address string, pair KeyPair, clientCA string, handler http.Handler, log *slog.Logger) (*listener, error) {
+	material, err := newCertificate(app.Secrets, pair, clientCA, log)
+	if err != nil {
+		return nil, fmt.Errorf("tls: %w", err)
+	}
+	if _, err := material.load(ctx); err != nil {
+		material.close()
+		return nil, fmt.Errorf("tls: %w", err)
+	}
+	socket, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
+	if err != nil {
+		material.close()
+		return nil, err
+	}
+	return &listener{
+		// Without a write timeout, as an answer may be a stream. The body has its own limit in the core.
+		server: &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: app.LibraryLog()},
+		socket: tls.NewListener(socket, &tls.Config{MinVersion: tls.VersionTLS13, GetConfigForClient: material.handshake}),
+		tls:    material,
+	}, nil
+}
+
+// finish takes no new connections and says whether all calls ended in time.
+func (l *listener) finish(limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	return !errors.Is(l.server.Shutdown(ctx), context.DeadlineExceeded)
+}
+
+func (l *listener) close() {
+	_ = l.server.Close()
+	_ = l.socket.Close()
+	l.tls.close()
+}
