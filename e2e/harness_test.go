@@ -352,6 +352,7 @@ type options struct {
 	management string // YAML under `management:`
 	spec       string
 	secrets    string
+	providers  string // further ones beside `file`
 	extra      string
 	clientCA   bool
 	env        []string
@@ -372,7 +373,7 @@ func (w *world) bootstrap(o *options) string {
 	if o.clientCA {
 		fmt.Fprintf(&b, ", clientCa: %s", w.path("callers.pem"))
 	}
-	fmt.Fprintf(&b, "}\nproviders:\n  file: {module: file, root: %s}\n", w.path("secrets"))
+	fmt.Fprintf(&b, "}\nproviders:\n  file: {module: file, root: %s}\n%s", w.path("secrets"), o.providers)
 	if o.secrets == "" {
 		o.secrets = "{refresh: 200ms, maxStaleness: 10s}"
 	}
