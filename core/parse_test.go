@@ -3,12 +3,16 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"html"
 	"io"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"unicode/utf16"
 )
 
 // Whatever is accepted means the same to every reader: decoding changes no structure and cleaning changes nothing.
@@ -81,23 +85,72 @@ func leaves(v any) int {
 func FuzzMask(f *testing.F) {
 	f.Add("before secret-value-1 after", 3)
 	f.Add("secret-value-secret-value-1", 7)
+	f.Add(`{"a":"\u0073ecret\u002Dvalue\u002d1"}`, 5)
+	f.Add("a=%73ecret-value%2D1&b=%", 5)
 	f.Fuzz(func(t *testing.T, text string, size int) {
 		const secret = "secret-value-1"
-		patterns := maskPatterns([]string{secret})
 		for name, in := range map[string]io.Reader{"whole": strings.NewReader(text), "bytes": iotest.OneByteReader(strings.NewReader(text)), "halves": iotest.HalfReader(strings.NewReader(text))} {
-			r := newMaskReader(io.NopCloser(in), patterns, func() {})
+			r := newMaskReader(io.NopCloser(in), []string{secret}, func() {})
 			var out bytes.Buffer
 			if _, err := io.CopyBuffer(struct{ io.Writer }{&out}, struct{ io.Reader }{r}, make([]byte, 1+uint(size)%64)); err != nil {
 				t.Fatal(err)
 			}
-			if out.Len() != len(text) || strings.Contains(out.String(), secret) {
+			var inJSON string
+			_ = json.Unmarshal([]byte(`"`+out.String()+`"`), &inJSON)
+			inQuery, _ := url.QueryUnescape(out.String())
+			if out.Len() != len(text) || strings.Contains(out.String()+"\n"+inJSON+"\n"+inQuery, secret) {
 				t.Fatalf("%s: %q became %q", name, text, out.String())
 			}
-			if !strings.Contains(text, secret[:4]) && out.String() != text {
+			if !strings.Contains(text, secret[:4]) && !strings.ContainsAny(text, escapeStarts) && out.String() != text {
 				t.Fatalf("%s: %q became %q", name, text, out.String())
 			}
 		}
 	})
+}
+
+// A server may spell what it echoes by any escapes of JSON, a URL or HTML, also mixed.
+func TestMaskKnowsEscapes(t *testing.T) {
+	const secret = `a+b/c==~ "é\n&😀%2B`
+	units := func(format string) (out string) {
+		for _, u := range utf16.Encode([]rune(secret)) {
+			out += fmt.Sprintf(format, u)
+		}
+		return out
+	}
+	quoted, _ := json.Marshal(secret)
+	inJSON := strings.Trim(string(quoted), `"`)
+	percents := strings.ReplaceAll(url.QueryEscape(secret), "+", "%20")
+	for name, spelling := range map[string]string{
+		"as it is":           secret,
+		"JSON":               inJSON,
+		"JSON with \\/":      strings.ReplaceAll(inJSON, "/", `\/`),
+		"JSON, all, lower":   units(`\u%04x`),
+		"JSON, all, upper":   units(`\u%04X`),
+		"JSON, plus, upper":  strings.Replace(inJSON, "+", `\u002B`, 1),
+		"query":              url.QueryEscape(secret),
+		"query, lower":       regexp.MustCompile(`%..`).ReplaceAllStringFunc(url.QueryEscape(secret), strings.ToLower),
+		"path":               percents,
+		"path, plus as is":   url.PathEscape(secret),
+		"HTML":               html.EscapeString(secret),
+		"HTML, plus, number": strings.Replace(html.EscapeString(secret), "+", "&#x2B;", 1),
+		"mixed":              strings.Replace(strings.Replace(inJSON, "+", "%2b", 1), "/", `\u002f`, 1),
+	} {
+		want := "<" + strings.Repeat("*", len(spelling)) + `>\u002`
+		for _, in := range []io.Reader{strings.NewReader("<" + spelling + `>\u002`), iotest.OneByteReader(strings.NewReader("<" + spelling + `>\u002`))} {
+			got, err := io.ReadAll(newMaskReader(io.NopCloser(in), secretsToMask([]string{"", secret, "a+b"}), func() {}))
+			if err != nil || string(got) != want {
+				t.Errorf("%s: %s became %s %v", name, spelling, got, err)
+			}
+		}
+	}
+	// Nothing is held back from a stream that no secret has begun in.
+	in, out := io.Pipe()
+	r := newMaskReader(in, []string{secret}, func() {})
+	go func() { _, _ = io.WriteString(out, `data: \d+ 100% & more`+"\n\n") }()
+	buf := make([]byte, 99)
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != `data: \d+ 100% & more`+"\n\n" {
+		t.Errorf("%q %v", buf[:n], err)
+	}
 }
 
 func TestRules(t *testing.T) {

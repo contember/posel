@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -139,6 +140,23 @@ func TestJSONLogin(t *testing.T) {
 	p.ok("operator", "refresh", "orders")
 	get().want(t, 200, "answered", "")
 	d.expect(t, "a new password", 3, 14)
+
+	// An answer that nobody can read still says that the token is refused.
+	d.change(func() {
+		d.operation = func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Content-Encoding", "gzip")
+			respond(rw, 401, `x`)
+		}
+	})
+	get().want(t, 504, "maybe-sent", "answer-encoded")
+	d.change(func() { d.operation = nil })
+	get().want(t, 200, "answered", "")
+	d.expect(t, "after a refused token in a compressed answer", 4, 16)
+
+	// Without a daily limit nothing would hold back a second call of the same name.
+	named := ask{method: "GET", host: orderHost, uri: "/orders/1", header: map[string]string{"X-Posel-Operation": "operation-1"}}
+	p.call(named).want(t, 400, "refused", "operation-unused")
+	d.expect(t, "a name that would not be used", 4, 16)
 }
 
 func TestLoginTokenEnds(t *testing.T) {
@@ -166,7 +184,8 @@ func TestLoginTokenEnds(t *testing.T) {
 func TestLoginFails(t *testing.T) {
 	w := newWorld(t)
 	d := w.orderDesk()
-	p := w.start(options{spec: w.orderSpec("", "")})
+	p := w.controller(options{})
+	p.apply(w.orderSpec("", ""), 0)
 	reply := func(status int, body string) http.HandlerFunc {
 		return func(rw http.ResponseWriter, r *http.Request) { respond(rw, status, body) }
 	}
@@ -190,6 +209,8 @@ func TestLoginFails(t *testing.T) {
 		"token of parts": {reply(200, `{"accessToken":"x\r\nX-Admin: 1","expiresIn":60}`), "login-answer"},
 	} {
 		d.change(func() { d.login = c.login })
+		d.rotate() // a refused password is not tried again at once
+		p.ok("operator", "refresh", "orders")
 		if a := p.get(orderHost, "/orders/1"); a.result != "not-sent" || a.reason != c.reason {
 			t.Errorf("%s: %s", name, a)
 		}
@@ -265,10 +286,132 @@ func TestDailyLimitByOperationHeader(t *testing.T) {
 	expect("up to the limit", 1000, 6)
 }
 
+// A password the vendor refused is not tried by every call, which could lock the account. A new one is, at once.
+func TestRefusedLoginIsRemembered(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.controller(options{})
+	p.apply(w.orderSpec("", ""), 0)
+	get := func() answer { return p.get(orderHost, "/orders/1") }
+	d.change(func() { d.password = unique("password") })
+	for range 5 {
+		get().want(t, 502, "not-sent", "login-refused")
+	}
+	d.expect(t, "a changed password", 1, 0)
+	d.rotate()
+	p.ok("operator", "refresh", "orders")
+	get().want(t, 200, "answered", "")
+	d.change(func() {
+		d.token = ""
+		d.login = func(rw http.ResponseWriter, r *http.Request) { respond(rw, 503, `{}`) }
+	})
+	get().want(t, 401, "answered", "")
+	for range 2 {
+		get().want(t, 502, "not-sent", "login-unreachable")
+	}
+	d.expect(t, "a login that failed says nothing about the password", 4, 2)
+	d.change(func() {
+		d.login = func(rw http.ResponseWriter, r *http.Request) {
+			d.token = unique("token")
+			respond(rw, 201, `{"accessToken":"`+d.token+`","expiresIn":7200}`)
+		}
+	})
+	get().want(t, 200, "answered", "")
+}
+
+// The vendor may repeat the token and the password in any answer to an operation.
+func TestLoginEchoes(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.start(options{spec: w.orderSpec("", "")})
+	escaped := func(s string) string {
+		return strings.NewReplacer("+", `\u002B`, "/", `\u002f`, "=", `\u003D`).Replace(s)
+	}
+	for _, status := range []int{200, 302, 401, 500} {
+		var token, password string
+		d.change(func() {
+			d.operation = func(rw http.ResponseWriter, r *http.Request) {
+				token, password = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), d.password
+				rw.Header().Set("Location", "https://"+orderHost+"/x?token="+url.QueryEscape(token))
+				rw.Header().Set("X-Seen", token)
+				respond(rw, status, `{"plain":["`+token+`","`+password+`"],"escaped":["Bearer `+escaped(token)+`","`+escaped(password)+`"]}`)
+			}
+		})
+		a := p.get(orderHost, "/orders/1").want(t, status, "answered", "")
+		var echo struct{ Plain, Escaped []string }
+		if err := json.Unmarshal([]byte(a.body), &echo); err != nil || len(echo.Escaped) != 2 {
+			t.Fatalf("%d: %v %s", status, err, a.body)
+		}
+		location, _ := url.QueryUnescape(a.header.Get("Location"))
+		seen := strings.Join(append(append(echo.Plain, echo.Escaped...), location, a.header.Get("X-Seen")), " ")
+		if token == "" || strings.Contains(seen, token) || strings.Contains(seen, password) || !strings.Contains(a.header.Get("X-Seen"), "***") {
+			t.Errorf("%d: the application can read %s", status, seen)
+		}
+	}
+}
+
+// A stop is confirmed only when no password is on its way either.
+func TestStopEndsTheLogin(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	began, ended := make(chan struct{}), make(chan struct{})
+	d.login = func(_ http.ResponseWriter, r *http.Request) {
+		close(began)
+		<-r.Context().Done()
+		close(ended)
+		panic(http.ErrAbortHandler)
+	}
+	p := w.controller(options{})
+	p.apply(w.orderSpec("", ""), 0)
+	waiting := make(chan answer, 2)
+	for range 2 {
+		go func() { waiting <- p.get(orderHost, "/orders/1") }()
+	}
+	<-began
+	p.ok("operator", "pause", "--upstream", "orders", "--reason", "incident")
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Error("the login goes on after the stop")
+	}
+	for range 2 {
+		(<-waiting).want(t, 502, "not-sent", "suspended")
+	}
+}
+
+// What the login took must not cost an operation its outcome.
+func TestSlowLoginSendsNoOperation(t *testing.T) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	d.login = func(rw http.ResponseWriter, r *http.Request) {
+		time.Sleep(1200 * time.Millisecond)
+		d.token = unique("token")
+		respond(rw, 200, `{"accessToken":"`+d.token+`","expiresIn":7200}`)
+	}
+	p := w.start(options{spec: strings.Replace(w.orderSpec("", ""), "    body: {module: json}\n", "    body: {module: json}\n    answerTimeout: 2s\n", 1)})
+	refund := func() answer {
+		return p.post(orderHost, "/orders/1/refunds", `{"items":[],"totalPrice":{"amount":1,"currency":"CZK"}}`)
+	}
+	refund().want(t, 502, "not-sent", "timeout")
+	d.expect(t, "too late for the refund", 1, 0)
+	refund().want(t, 200, "answered", "")
+	d.expect(t, "with the token from before", 1, 1)
+}
+
 func TestLoginSpec(t *testing.T) {
 	w := newWorld(t)
 	w.orderDesk()
 	p := w.controller(options{})
+	limited := func(daily string) string { return w.orderSpec("", "    daily: {"+daily+"}\n") }
+	p.ok("deployer", "validate", "-f", w.file("limited.yaml", limited("amount: totalPrice.amount, max: 9, once: [X-Posel-Operation]")))
+	for name, daily := range map[string]string{
+		"a total for each name": "amount: totalPrice.amount, max: 9, once: [X-Posel-Operation], by: [X-Posel-Operation]",
+		"a name as an amount":   "amount: X-Posel-Operation, max: 9, once: [X-Posel-Operation]",
+	} {
+		if out, err := p.ctl("deployer", "validate", "-f", w.file("limited.yaml", limited(daily))); err == nil || !strings.Contains(out, "once only") {
+			t.Errorf("%s: %v %s", name, err, out)
+		}
+	}
 	good := w.orderSpec("", "")
 	p.ok("deployer", "validate", "-f", w.file("good.yaml", good))
 	for name, c := range map[string]struct{ from, to, want string }{

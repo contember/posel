@@ -36,8 +36,12 @@ func (d *Daily) prepare(fields Rules) (err error) {
 	if d.Max <= 0 || d.Amount == "" || len(d.Once) == 0 {
 		return errors.New("amount, once and a max above zero are required")
 	}
+	if name := HeaderOperation; name == d.Amount || slices.Contains(d.By, name) {
+		// No rule judges the header, so the caller could choose the total by it.
+		return fmt.Errorf("%s can stand in once only", name)
+	}
 	for _, name := range slices.Concat([]string{d.Amount}, d.Once, d.By) {
-		if name == HeaderOperation && slices.Contains(d.Once, name) {
+		if name == HeaderOperation {
 			continue
 		}
 		// Each must be there exactly once, or the operation would have no identity or two amounts.

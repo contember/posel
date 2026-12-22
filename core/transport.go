@@ -98,6 +98,7 @@ func (t *transport) outgoingHeader(in http.Header) http.Header {
 // masked. One limit covers everything up to the answer's header, a slow upload included, or up to its end when a module
 // must read it whole. It ends the call by cancel.
 func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d *Decision, header http.Header) (*http.Response, error) {
+	started := time.Now()
 	limit := time.AfterFunc(t.timeout, func() { cancel(FailBeforeSend("timeout")) })
 	defer limit.Stop()
 	call := &Call{Decision: d, Header: t.outgoingHeader(header), Body: d.Body}
@@ -111,6 +112,10 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 			}
 			return nil, f
 		}
+	}
+	// The vendor must have time to answer. A write cut in the middle could not be sent again.
+	if !reads(d.Method) && time.Since(started) > t.timeout/2 {
+		return nil, FailBeforeSend("timeout")
 	}
 	// A slow secret may have taken a while. The reservation is refused when the stops have changed since this check.
 	if f := t.app.brake.check(d); f != nil {
@@ -134,7 +139,7 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 
-	read := call.Method == http.MethodGet || call.Method == http.MethodHead
+	read := reads(call.Method)
 	// Go repeats a request on a reused connection when its body is absent or replayable. A body that is neither nil
 	// nor http.NoBody and has no GetBody is documented to prevent that.
 	var body io.ReadCloser = io.NopCloser(onlyReader{bytes.NewReader(call.Body)})
@@ -159,6 +164,8 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	}
 	return t.answer(ctx, call, res, limit)
 }
+
+func reads(method string) bool { return method == http.MethodGet || method == http.MethodHead }
 
 type onlyReader struct{ io.Reader }
 
@@ -197,6 +204,14 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		res.Body.Close()
 		return nil, Unknown, FailAfterSend(reason)
 	}
+	if res.StatusCode == http.StatusUnauthorized {
+		// Before anything can end the call, or the refused token would stay in use.
+		for _, a := range t.auths {
+			if r, ok := a.(Rejectable); ok {
+				r.Rejected(call)
+			}
+		}
+	}
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return fail("unexpected-upgrade")
 	}
@@ -217,16 +232,6 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		}
 	}
 	outcome = Unknown
-	if slices.Contains(t.refusals, res.StatusCode) {
-		outcome = NotDone
-	}
-	if res.StatusCode == http.StatusUnauthorized {
-		for _, a := range t.auths {
-			if r, ok := a.(Rejectable); ok {
-				r.Rejected(call)
-			}
-		}
-	}
 	if t.readers != nil {
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxReadAnswer+1))
 		switch {
@@ -257,22 +262,25 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		if !limit.Stop() {
 			return fail("timeout")
 		}
-		if res.StatusCode/100 == 2 {
+		// Only here: where a module reads the answer, a status must not overrule what it found, or did not.
+		if slices.Contains(t.refusals, res.StatusCode) {
+			outcome = NotDone
+		} else if res.StatusCode/100 == 2 {
 			outcome = Done
 		}
 		res.Body = &patient{res.Body, limit, t.timeout}
 	}
-	patterns := maskPatterns(call.sensitive)
+	secrets := secretsToMask(call.sensitive)
 	found := func() { call.masked = true }
 	for _, values := range res.Header {
 		for i, v := range values {
-			if b := []byte(v); maskBytes(b, patterns) {
+			if b := []byte(v); maskBytes(b, secrets) {
 				found()
 				values[i] = string(b)
 			}
 		}
 	}
-	res.Body = newMaskReader(res.Body, patterns, found)
+	res.Body = newMaskReader(res.Body, secrets, found)
 	return res, outcome, nil
 }
 

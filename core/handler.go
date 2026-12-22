@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -154,8 +155,13 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 	}
 	grant := s.Spec.Grants[d.Grant]
 	d.pattern, d.operation = grant.Path, grant.Operation
+	d.operationID = strings.Join(r.Header.Values(HeaderOperation), ",")
 	if grant.Daily != nil {
-		d.limited, d.operationID = grant, strings.Join(r.Header.Values(HeaderOperation), ",")
+		d.limited = grant
+	}
+	if d.operationID != "" && (grant.Daily == nil || !slices.Contains(grant.Daily.Once, HeaderOperation)) {
+		// The application believes that a repeated call would not go out.
+		return RefuseStatus("operation-unused", http.StatusBadRequest)
 	}
 	release()
 	if ctx.Err() != nil {

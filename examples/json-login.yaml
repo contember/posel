@@ -16,8 +16,9 @@ upstreams:
         expiresField: expiresIn
         lifetime: 1h # when the answer states none
     body: {module: json}
-    # The statuses by which this vendor says that nothing was done.
-    refusals: [400, 404, 422, 429]
+    # The statuses by which this vendor says that nothing was done. With 401, a refund that met an expired token can be
+    # sent again under the same name.
+    refusals: [400, 401, 404, 422, 429]
     answerTimeout: 8s # below the application's own limit
 grants:
   order: {principal: web, upstream: orders, method: GET, path: "/orders/{id}"}

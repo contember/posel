@@ -127,8 +127,8 @@ func (l *Login) exchange(ctx context.Context, values []string) (core.Token, erro
 	switch {
 	case res.StatusCode >= 500:
 		return core.Token{}, core.FailBeforeSend("login-unreachable")
-	case res.StatusCode != http.StatusOK:
-		return core.Token{}, core.FailBeforeSend("login-refused")
+	case res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated:
+		return core.Token{}, &core.CredentialRefused{Failure: core.FailBeforeSend("login-refused")}
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	var answer map[string]json.RawMessage
