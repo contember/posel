@@ -26,7 +26,7 @@ func (w *world) streamSpec() string {
   slow: {principal: web, upstream: stream, method: GET, path: /slow}
   pay: {principal: web, upstream: pay, method: POST, path: /payments, fields: {amount: {max: 10}}}
 `), "upstreams:\n", `upstreams:
-  stream: {origin: https://stream.example.com, auth: [{module: bearer, token: "file://shop"}]}
+  stream: {origin: https://stream.example.com, auth: [{module: bearer, token: "file://shop"}], answerTypes: [text/event-stream]}
   pay: {origin: https://pay.example.com, auth: [{module: bearer, token: "file://shop"}], body: {module: json}}
 `, 1)
 }
@@ -446,7 +446,7 @@ func TestExamples(t *testing.T) {
 		t.Errorf("%v %s", err, out)
 	}
 	p := newWorld(t).controller(options{})
-	for _, spec := range []string{"mail", "gpwebpay"} {
+	for _, spec := range []string{"mail", "gpwebpay", "json-login"} {
 		p.ok("deployer", "validate", "-f", "../examples/"+spec+".yaml")
 	}
 }

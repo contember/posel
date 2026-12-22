@@ -32,6 +32,7 @@ type Config struct {
 type App struct {
 	Secrets *Secrets
 	Network *Network
+	Tokens  *Tokens
 
 	log           *slog.Logger
 	context       *Context
@@ -54,7 +55,7 @@ const (
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
+	a := &App{log: logger, Network: config.Network, Tokens: NewTokens(), brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}

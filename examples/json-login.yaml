@@ -1,0 +1,35 @@
+# Refunds at a vendor that trades a user name and a password for a short-lived token and has no key for an operation.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  orders:
+    origin: https://orders.example.com
+    auth:
+      - module: json_login
+        url: https://orders.example.com/login
+        username: "file://orders#username"
+        password: "file://orders#password"
+        tokenField: accessToken
+        expiresField: expiresIn
+        lifetime: 1h # when the answer states none
+    body: {module: json}
+    # The statuses by which this vendor says that nothing was done. With 401, a refund that met an expired token can be
+    # sent again under the same name.
+    refusals: [400, 401, 404, 422, 429]
+    answerTimeout: 8s # below the application's own limit
+grants:
+  order: {principal: web, upstream: orders, method: GET, path: "/orders/{id}"}
+  refund:
+    principal: web
+    upstream: orders
+    method: POST
+    path: "/orders/{id}/refunds"
+    fields:
+      totalPrice.amount: {min: 1, max: 1000000}
+      totalPrice.currency: {in: [CZK, EUR]}
+      reason: {maxLength: 200}
+    # The application names each refund in the header X-Posel-Operation.
+    daily: {amount: totalPrice.amount, max: 5000000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague}

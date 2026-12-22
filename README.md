@@ -2,7 +2,7 @@
 
 An HTTP gateway for calls to external APIs. An application calls Posel instead of the vendor, so it never holds the vendor's keys, passwords or client certificates. Posel checks that the caller may perform the operation, adds the credentials and forwards the request.
 
-**Status:** early. It runs and is tested against local mocks; it has not carried production traffic. It can add a bearer key and sign requests of the GP webpay WS API.
+**Status:** early. It runs and is tested against local mocks; it has not carried production traffic. It can add a bearer key, log in for a short-lived token and sign requests of the GP webpay WS API.
 
 - [How it works](docs/how-it-works.md): the way of a call, what the application learns, management and limits.
 - [Backlog](docs/backlog.md): what was left out and why.

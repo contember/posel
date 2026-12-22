@@ -8,7 +8,7 @@
 4. A grant must match the principal, upstream, method, path, query and every field of the body. What no grant names is refused.
 5. Suspensions are checked.
 6. Posel writes the request anew with a short list of the caller's headers, adds the credential and sends it once. It never repeats a request and never follows a redirect.
-7. The answer passes with the credential masked.
+7. The answer passes with the credential masked: the status, a short list of headers and the body, if it is JSON or of a type that the upstream names.
 
 ## What the application learns
 
@@ -24,6 +24,7 @@ Every answer of Posel has `X-Posel-Result`:
 `X-Posel-Reason` says why. `X-Posel-Call` identifies the call in the log. The application may send its own, 16 to 64 hexadecimal digits and hyphens. A connection that breaks without `X-Posel-Result` counts as `maybe-sent`.
 
 - An answer that breaks off begins with `answered` and its connection breaks before the end. It never looks complete.
+- `answered` with the reason `answer-withheld` means that the vendor sent a body of another type, such as an error page in HTML. The status is the vendor's, the body is empty.
 - A result speaks about one attempt. A `refused` or `not-sent` that follows a `maybe-sent` of the same operation does not mean that the operation did not happen. Where a grant has a daily limit, Posel knows its operations and says `already-sent` instead.
 - Switch off your HTTP client's own retries for writes. Posel sends a call once, but it cannot know that two calls are one.
 - A request that is not valid HTTP gets 400, 417, 431, 501 or 505 from the HTTP server without `X-Posel-Result`. Nothing was sent.
@@ -73,7 +74,11 @@ A grant can bound the sum of an amount over one day:
 daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], timeZone: Europe/Prague}
 ```
 
-`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation. `by` splits the total, for example by merchant. They are compared as text, so `7` and `07` are two values; a `pattern` should let only one spelling through. The day starts at midnight in `timeZone`, UTC when it is absent.
+`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation, together with the parameters in the path. When the body has no such field, `once: [X-Posel-Operation]` takes the application's own name for the operation from that header; it has 8 to 128 characters and the vendor never sees it. `by` splits the total, for example by merchant. They are compared as text, so `7` and `07` are two values; a `pattern` should let only one spelling through. The day starts at midnight in `timeZone`, UTC when it is absent.
+
+`X-Posel-Operation` can stand in `once` only. All callers of the vendor share its names: if two applications call their refunds of one order `refund-0001`, the second is taken for a repeated one. So put something of the application's own into the name. A call that sends the header to a grant that does not use it is refused as `operation-unused`, as nothing would hold back a second one.
+
+The values of `once` and `by` and the parameters in the path are kept in the state, and `posel limits` shows them to every viewer.
 
 Store the identity of an operation before its first attempt and use the same one for every retry. A retry under a new one is a new operation: it goes out at once, and Posel cannot tell that the money was meant once.
 
@@ -104,6 +109,8 @@ A release is refused when the vendor confirmed the operation, when its call may 
 
 When the state cannot take how a call ended, Posel keeps the outcome and writes it again until that succeeds, at the latest at its own end. `posel status` counts those as `unwrittenOutcomes`. Until then the amount stays, a release is refused and the operation ends as `already-sent`, also one that was never sent. Posel keeps at most 500 calls with a daily limit that run or wait like this. Over that, further ones are not sent and end as `maybe-sent`, `state-unavailable`. If the process dies before that, the operation stays blocked: after a look at the vendor, release the amount and give the operation a new identity.
 
+The vendor's proof of a refusal is what a module can verify, or a status the upstream lists in `refusals`, such as `[400, 404, 422, 429]`. List only those by which this vendor's API says that nothing was done. A 408 and 5xx are not accepted there. Where a module verifies the answer, `refusals` do not count: a status is not signed.
+
 A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
 
 When the state file cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
@@ -124,6 +131,20 @@ Without the gateway's certificate nothing is sent, as no answer could be verifie
 
 See `examples/gpwebpay.yaml`.
 
+## Login with a name and a password
+
+`auth: [{module: json_login, url: …, username: …, password: …}]` posts both as a JSON object to `url`, reads a token from the JSON answer and sends it as a bearer. `usernameField`, `passwordField`, `tokenField` and `expiresField` rename the members, `lifetime` is used when the answer states none. The login takes at most 10 seconds and counts into `answerTimeout`. When it leaves less than half of that to a call other than `GET` and `HEAD`, the call is not sent and ends as `not-sent`, `timeout`; the next one has the token ready.
+
+One token serves all calls until a minute before it ends, also after a new revision. It is kept in memory only. A changed password gets a new token.
+
+When the vendor answers 401, the caller gets that answer and Posel forgets the token, so the next call logs in again. The refused call is not repeated. If it had a daily limit, its amount stays and the same operation ends as `already-sent`, unless `refusals` has 401. List it when this vendor checks the token before it does anything.
+
+A login that fails means `not-sent`, with the reason `login-refused`, `login-unreachable` or `login-answer`. After `login-refused` Posel does not try the same password again for 15 seconds, so that traffic does not lock the account. A changed password is tried at once.
+
+A suspension ends a login too. It is confirmed when the login has ended, unless calls of another upstream wait for the same one.
+
+See `examples/json-login.yaml`.
+
 ## The end of the process
 
 On SIGTERM Posel takes no new connections and lets running calls finish for `gracePeriod` (20 seconds by default). A call that is still running then, or still being received, ends as `maybe-sent` or `not-sent` with the reason `stopping`.
@@ -133,7 +154,9 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 ## Limits
 
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
-- Masking covers the usual spellings of a credential. A vendor that wants to give the credential away in another form can.
+- Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type never passes.
+- A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body, and binary bodies do not pass at all.
+- Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
 - Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
 - `min` and `max` compare numbers, so they let a fraction through. Where only whole units make sense, add `pattern: '\d+'`.

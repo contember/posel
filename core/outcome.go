@@ -25,6 +25,8 @@ const (
 	HeaderResult = "X-Posel-Result"
 	HeaderReason = "X-Posel-Reason"
 	HeaderCall   = "X-Posel-Call"
+	// HeaderOperation is the application's own name for an operation that may go out once. The vendor never sees it.
+	HeaderOperation = "X-Posel-Operation"
 )
 
 // Failure is a call that ended without the vendor's answer. Reason is a fixed word: it goes to the caller and to the

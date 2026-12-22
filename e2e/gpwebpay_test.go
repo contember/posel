@@ -273,8 +273,8 @@ func (w *world) gateway() (*vendor, *atomic.Value) {
 	return w.vendor(cardHost, func(rw http.ResponseWriter, r *http.Request) {
 		q := readSigned(string(must(io.ReadAll(r.Body))))
 		message := q.Values["messageId"]
-		fault := func(code, secondary string) {
-			rw.WriteHeader(500)
+		fault := func(status int, code, secondary string) {
+			rw.WriteHeader(status)
 			fmt.Fprintf(rw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>x</faultstring><detail><o:serviceException %s><t:messageId>%s</t:messageId><t:primaryReturnCode>%s</t:primaryReturnCode><t:secondaryReturnCode>%s</t:secondaryReturnCode><t:signature>%s</t:signature></o:serviceException></detail></s:Fault></s:Body></s:Envelope>`,
 				ns, message, code, secondary, signSHA1(gateway, message, code, secondary))
 		}
@@ -283,7 +283,10 @@ func (w *world) gateway() (*vendor, *atomic.Value) {
 		way := strings.Fields(how.Load().(string))
 		switch way[0] {
 		case "fault":
-			fault(way[1], way[2])
+			fault(500, way[1], way[2])
+			return
+		case "fault-as-400":
+			fault(400, way[1], way[2])
 			return
 		case "silent":
 			<-r.Context().Done()
@@ -428,7 +431,7 @@ func TestWhatFreesTheAmount(t *testing.T) {
 	w := newWorld(t)
 	_, how := w.gateway()
 	p := w.controller(options{})
-	p.apply(strings.Replace(w.cardSpec(daily), "origin: https://cards.example.com\n", "origin: https://cards.example.com\n    answerTimeout: 3s\n", 1), 0)
+	p.apply(strings.Replace(w.cardSpec(daily), "origin: https://cards.example.com\n", "origin: https://cards.example.com\n    answerTimeout: 3s\n    refusals: [400]\n", 1), 0)
 	n, total := 0, int64(0)
 	try := func(way string, status int, result, reason, outcome string) answer {
 		t.Helper()
@@ -454,6 +457,12 @@ func TestWhatFreesTheAmount(t *testing.T) {
 			t.Errorf("%s: %s", code, a)
 		}
 	}
+	// The status is not signed, so it adds nothing to what the signed code says.
+	for _, code := range []string{"80 0", "1000 0"} {
+		try("fault-as-400 "+code, 400, "answered", "", "unknown")
+		p.soap(refundXML(message(n), "10")).want(t, 409, "maybe-sent", "already-sent")
+	}
+	try("fault-as-400 20 0", 400, "answered", "", "not-done")
 	for _, way := range []string{"other-key", "unknown-field", "separator"} {
 		try(way, 504, "maybe-sent", "answer-unverified", "unknown")
 	}

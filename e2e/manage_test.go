@@ -118,6 +118,7 @@ func TestSpecIsStrict(t *testing.T) {
 		"two documents":            {"apiVersion", "a: 1\n---\napiVersion", "one document"},
 		"parameter not in path":    {`"/orders/{id}"`, `"/orders/{id}", params: {ip: {}}`, "ip"},
 		"wrong type of a field":    {"method: GET", "method: [GET]", "method"},
+		"answer type with a star":  {"    body: {module: json}", "    body: {module: json}\n    answerTypes: ['text/*']", "answerTypes"},
 		"principal shares an ID":   {"principals:\n", "principals:\n  wab: {identities: [{trust: platform, subject: \"" + roleWeb + "\"}]}\n", "share"},
 	} {
 		if !strings.Contains(good, c.from) {

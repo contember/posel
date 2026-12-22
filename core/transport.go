@@ -6,10 +6,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,9 +21,11 @@ import (
 // transport is the last step of a call: it writes the vendor's request anew from the decision, adds the credentials
 // and sends it once.
 type transport struct {
-	app    *App
-	origin *url.URL
-	auths  []Auth
+	app      *App
+	origin   *url.URL
+	auths    []Auth
+	refusals []int
+	types    []string
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
@@ -42,7 +46,7 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	if u.AnswerTimeout != nil {
 		timeout = time.Duration(*u.AnswerTimeout)
 	}
-	t := &transport{app: ctx.App, origin: origin, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
+	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	for _, raw := range u.Auth {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
@@ -96,6 +100,7 @@ func (t *transport) outgoingHeader(in http.Header) http.Header {
 // masked. One limit covers everything up to the answer's header, a slow upload included, or up to its end when a module
 // must read it whole. It ends the call by cancel.
 func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d *Decision, header http.Header) (*http.Response, error) {
+	started := time.Now()
 	limit := time.AfterFunc(t.timeout, func() { cancel(FailBeforeSend("timeout")) })
 	defer limit.Stop()
 	call := &Call{Decision: d, Header: t.outgoingHeader(header), Body: d.Body}
@@ -110,6 +115,10 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 			return nil, f
 		}
 	}
+	// The vendor must have time to answer. A write cut in the middle could not be sent again.
+	if !reads(d.Method) && time.Since(started) > t.timeout/2 {
+		return nil, FailBeforeSend("timeout")
+	}
 	// A slow secret may have taken a while. The reservation is refused when the stops have changed since this check.
 	if f := t.app.brake.check(d); f != nil {
 		return nil, f
@@ -123,7 +132,11 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 		outcome = NotDone
 	}
 	settle(outcome)
-	return res, err
+	if err != nil {
+		return nil, err
+	}
+	t.pass(call, res)
+	return res, nil
 }
 
 // exchange sends the finished call and says what the answer proves. A cut, a timeout and an answer nobody can read
@@ -132,7 +145,7 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 
-	read := call.Method == http.MethodGet || call.Method == http.MethodHead
+	read := reads(call.Method)
 	// Go repeats a request on a reused connection when its body is absent or replayable. A body that is neither nil
 	// nor http.NoBody and has no GetBody is documented to prevent that.
 	var body io.ReadCloser = io.NopCloser(onlyReader{bytes.NewReader(call.Body)})
@@ -158,6 +171,8 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	return t.answer(ctx, call, res, limit)
 }
 
+func reads(method string) bool { return method == http.MethodGet || method == http.MethodHead }
+
 type onlyReader struct{ io.Reader }
 
 // classify needs only one fact to say "not sent": no connection was ever ready to carry the request.
@@ -181,11 +196,26 @@ func classify(ctx context.Context, err error, connected bool) *Failure {
 	return FailBeforeSend(reason)
 }
 
-// dropped are the headers of one connection, not of the answer, and those a caller has no use for.
-var dropped = []string{
-	"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	"Alt-Svc", "Set-Cookie",
+// answered are the vendor's headers that reach the application. Any other could carry the credential in a spelling that
+// the mask does not know, and the application has no use for it.
+var answered = []string{"Content-Type", "Content-Length", "Content-Language", "Date", "Etag", "Last-Modified", "Retry-After"}
+
+// shown says whether the application gets the body of an answer with this header.
+func (t *transport) shown(h http.Header) bool {
+	types := h.Values("Content-Type")
+	if len(types) != 1 {
+		return false
+	}
+	name, parameters, err := mime.ParseMediaType(types[0])
+	// A star is the second way to write a parameter, which readers do not agree on.
+	if err != nil || strings.Contains(types[0], "*") || !slices.Contains([]string{"", "utf-8", "us-ascii"}, strings.ToLower(parameters["charset"])) {
+		return false
+	}
+	return name == "application/json" || strings.HasPrefix(name, "application/") && strings.HasSuffix(name, "+json") || slices.Contains(t.types, name)
 }
+
+// answerWithheld is the reason beside `answered` when the application gets no body.
+const answerWithheld = "answer-withheld"
 
 // maxReadAnswer bounds an answer that a module must see whole.
 const maxReadAnswer = 1 << 20
@@ -195,24 +225,19 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		res.Body.Close()
 		return nil, Unknown, FailAfterSend(reason)
 	}
+	if res.StatusCode == http.StatusUnauthorized {
+		// Before anything can end the call, or the refused token would stay in use.
+		for _, a := range t.auths {
+			if r, ok := a.(Rejectable); ok {
+				r.Rejected(call)
+			}
+		}
+	}
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return fail("unexpected-upgrade")
 	}
 	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
 		return fail("answer-encoded")
-	}
-	for _, line := range res.Header.Values("Connection") {
-		for name := range strings.SplitSeq(line, ",") {
-			res.Header.Del(strings.TrimSpace(name))
-		}
-	}
-	for _, name := range dropped {
-		res.Header.Del(name)
-	}
-	for name := range res.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-posel-") {
-			delete(res.Header, name)
-		}
 	}
 	outcome = Unknown
 	if t.readers != nil {
@@ -245,23 +270,63 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		if !limit.Stop() {
 			return fail("timeout")
 		}
-		if res.StatusCode/100 == 2 {
+		// Only here: where a module reads the answer, a status must not overrule what it found, or did not.
+		if slices.Contains(t.refusals, res.StatusCode) {
+			outcome = NotDone
+		} else if res.StatusCode/100 == 2 {
 			outcome = Done
 		}
 		res.Body = &patient{res.Body, limit, t.timeout}
 	}
-	patterns := maskPatterns(call.sensitive)
+	return res, outcome, nil
+}
+
+// firstPart is as much of a body as is looked at before the status goes out.
+const firstPart = 32 << 10
+
+// pass leaves in the answer what the application may see. It waits for the first part of the body, so it comes after
+// the outcome is written down.
+func (t *transport) pass(call *Call, res *http.Response) {
+	secrets := secretsToMask(call.sensitive)
 	found := func() { call.masked = true }
-	for _, values := range res.Header {
-		for i, v := range values {
-			if b := []byte(v); maskBytes(b, patterns) {
+	header := http.Header{}
+	for _, name := range answered {
+		for _, v := range res.Header.Values(name) {
+			b := []byte(v)
+			masked, suspect := maskBytes(b, secrets)
+			if masked {
 				found()
-				values[i] = string(b)
+			}
+			if !suspect && isText(b) {
+				header.Add(name, string(b))
 			}
 		}
 	}
-	res.Body = newMaskReader(res.Body, patterns, found)
-	return res, outcome, nil
+	shown := t.readers != nil || t.shown(res.Header)
+	res.Header = header
+	// No body is no secret, so its lack needs no word.
+	if res.ContentLength == 0 || call.Method == http.MethodHead || res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotModified {
+		return
+	}
+	if shown {
+		body := newMaskReader(&textReader{ReadCloser: res.Body}, secrets, found)
+		first := make([]byte, firstPart)
+		n, err := body.Read(first)
+		if !errors.Is(err, errSuspect) {
+			// Any other error comes again with the next read, after the status.
+			res.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(first[:n]), body), body}
+			return
+		}
+	}
+	res.Body.Close()
+	res.Body, res.ContentLength = http.NoBody, 0
+	header.Del("Content-Type")
+	header.Set("Content-Length", "0")
+	header.Set(HeaderReason, answerWithheld)
+	call.broken = answerWithheld
 }
 
 // patient ends the call when the vendor falls silent in the middle of its answer.
@@ -277,7 +342,7 @@ func (p *patient) Read(b []byte) (int, error) {
 	return p.ReadCloser.Read(b)
 }
 
-// deliver passes the answer on. The header goes out at once and whatever has happened to the call since: a caller that
+// deliver passes the answer on. The header goes out first and whatever has happened to the call since: a caller that
 // saw nothing of an answer may send the call again. A stop ends the body. An answer of unknown length may be a stream,
 // so its parts go out as they come.
 func deliver(ctx context.Context, w *recorder, res *http.Response) error {

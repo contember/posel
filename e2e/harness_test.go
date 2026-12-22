@@ -268,7 +268,7 @@ func (v *vendor) expect(t *testing.T, n int) []received {
 	return got
 }
 
-// vendor starts a mock for a host name. Bodies up to 1 MiB are remembered.
+// vendor starts a mock for a host name. Bodies up to 1 MiB are remembered. Its answers are JSON unless it says otherwise.
 func (w *world) vendor(host string, handler http.HandlerFunc) *vendor {
 	v := &vendor{origin: "https://" + host}
 	v.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -281,6 +281,7 @@ func (w *world) vendor(host string, handler http.HandlerFunc) *vendor {
 		v.mu.Lock()
 		v.got = append(v.got, rec)
 		v.mu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
 		handler(rw, r)
 	}))
 	cert := w.servers.issue(time.Hour, host)
