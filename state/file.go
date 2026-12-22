@@ -134,8 +134,11 @@ func revision(tx *bbolt.Tx, n int) (*Revision, error) {
 func (s *File) Active(context.Context) (r *Revision, err error) {
 	err = s.db.View(func(tx *bbolt.Tx) (err error) {
 		active, err := readNumber(tx.Bucket(bMeta).Get(kActive))
-		if err == nil {
-			r, err = revision(tx, int(active))
+		if err != nil || active == 0 {
+			return err
+		}
+		if r, err = revision(tx, int(active)); err == nil && r == nil {
+			err = fmt.Errorf("%w: there is no revision %d", errDamaged, active)
 		}
 		return err
 	})
@@ -297,7 +300,13 @@ func reservation(tx *bbolt.Tx, id string) (*Reservation, error) {
 		return nil, nil
 	}
 	r := &Reservation{}
-	return r, json.Unmarshal(raw, r)
+	if err := json.Unmarshal(raw, r); err != nil {
+		return nil, err
+	}
+	if !r.sound(id) {
+		return nil, fmt.Errorf("%w: reservation %s", errDamaged, id)
+	}
+	return r, nil
 }
 
 func (s *File) Reserve(_ context.Context, r core.Reservation, limit, suspensions int64) error {

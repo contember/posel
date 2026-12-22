@@ -140,6 +140,11 @@ type Reservation struct {
 	Reason     string       `json:"reason,omitempty"`
 }
 
+// sound says whether a stored reservation can be the one of this ID. One that lost its content would look free.
+func (r *Reservation) sound(id string) bool {
+	return r.ID == id && r.Attempt != "" && r.Amount > 0 && !(r.Held && r.ReleasedBy != "")
+}
+
 // releasable says why a person cannot release this attempt, nil when they can.
 func (r *Reservation) releasable(attempt string, now time.Time) error {
 	switch {

@@ -6,7 +6,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +143,134 @@ func TestReleaseAtAnotherInstance(t *testing.T) {
 	if err := b.Release(t.Context(), "a", "1", "olga", "x"); err != nil {
 		t.Errorf("its instance is gone: %v", err)
 	}
+	// The one that made it knows whether it still runs. It was asked before.
+	r.ID = "b"
+	if err := errors.Join(a.live(t.Context()), a.Reserve(t.Context(), r, 100, 0), a.Release(t.Context(), "b", "1", "olga", "x")); err != nil {
+		t.Errorf("at its own instance: %v", err)
+	}
+}
+
+// openBehind opens the table once more, through a line on which `before` sees each request first.
+func openBehind(t *testing.T, s *Dynamo, before func(action, body string)) *Dynamo {
+	t.Helper()
+	table := must(url.Parse(os.Getenv("POSEL_TEST_DYNAMODB")))
+	forward := httputil.NewSingleHostReverseProxy(table)
+	line := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := must(io.ReadAll(r.Body))
+		_, action, _ := strings.Cut(r.Header.Get("X-Amz-Target"), ".")
+		before(action, string(body))
+		// It goes on also when its sender has given up.
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(line.Close)
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *s.table, Region: "eu-central-1", Endpoint: line.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// A release is decided by what the table holds when it is written, not when it was read.
+func TestReleaseMeetsALateOutcome(t *testing.T) {
+	for name, c := range map[string]struct {
+		meanwhile func(a *Dynamo) error
+		want      error
+	}{
+		"it was carried out":     {func(a *Dynamo) error { return a.Settle(context.Background(), "a", "1", core.Done) }, ErrDone},
+		"its instance came back": {func(a *Dynamo) error { return a.live(context.Background()) }, ErrRunning},
+		"it did not happen":      {func(a *Dynamo) error { return a.Settle(context.Background(), "a", "1", core.NotDone) }, ErrOtherAttempt},
+	} {
+		a := testTable(t)
+		var once sync.Once
+		b := openBehind(t, a, func(action, _ string) {
+			if action == "TransactWriteItems" {
+				once.Do(func() {
+					if err := c.meanwhile(a); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		})
+		r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100, Until: time.Now().Add(-time.Minute)}
+		if err := a.Reserve(t.Context(), r, 100, 0); err != nil {
+			t.Fatal(err)
+		}
+		silent(t, a)
+		if err := b.Release(t.Context(), "a", "1", "olga", "x"); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if l, err := a.Limits(t.Context(), r.Day); err != nil || l.Reservations[0].ReleasedBy != "" {
+			t.Errorf("%s: %+v %v", name, l, err)
+		}
+	}
+}
+
+// The caller gives up while its reservation is on the way to the table. Nothing was sent, so nothing may stay taken,
+// whether it arrives before or after the attempt is cancelled.
+func TestLateReservation(t *testing.T) {
+	for name, early := range map[string]bool{"before it is cancelled": true, "after it": false} {
+		a := testTable(t)
+		sent, arrive, arrived := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var first, cancelled sync.Once
+		b := openBehind(t, a, func(action, body string) {
+			switch {
+			case action == "TransactWriteItems":
+				first.Do(func() {
+					close(sent)
+					<-arrive
+					// On its own way: the line forwards it only after this returns.
+					go func() {
+						for l, err := a.Limits(context.Background(), "2026-03-01"); early && err == nil && len(l.Reservations) == 0; {
+							l, err = a.Limits(context.Background(), "2026-03-01")
+						}
+						close(arrived)
+					}()
+				})
+			case action == "PutItem" && strings.Contains(body, pkCancelled) && early:
+				cancelled.Do(func() { close(arrive); <-arrived })
+			}
+		})
+		r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100}
+		ctx, leave := context.WithCancel(t.Context())
+		go func() { <-sent; leave() }()
+		if err := b.Reserve(ctx, r, 100, 0); err == nil {
+			t.Fatal("the caller did not give up")
+		}
+		if err := b.Settle(t.Context(), "a", "1", core.NotDone); err != nil {
+			t.Fatal(err)
+		}
+		if !early {
+			close(arrive)
+			time.Sleep(300 * time.Millisecond)
+		}
+		if l, err := a.Limits(t.Context(), r.Day); err != nil || l.Totals["refunds"] != 0 {
+			t.Errorf("%s: %+v %v", name, l, err)
+		}
+		r.Attempt = "2"
+		if err := b.Reserve(t.Context(), r, 100, 0); err != nil {
+			t.Errorf("%s: the operation again: %v", name, err)
+		}
+	}
+}
+
+// Whatever a call may write about itself leaves room for how it ends, in a record of at most 400 KB.
+func TestLargestReservation(t *testing.T) {
+	s := testTable(t)
+	r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 1, About: map[string]string{"id": strings.Repeat("\x01", 16<<10)}}
+	err := errors.Join(s.Reserve(t.Context(), r, 100, 0), s.Settle(t.Context(), "a", "1", core.Unknown), s.Release(t.Context(), "a", "1", "olga", strings.Repeat("\x01", 1000)))
+	if err != nil {
+		t.Error(err)
+	}
 }
 
 // What is not a number or not a known suspension is an error and never zero or nothing.
@@ -153,6 +286,7 @@ func TestDamagedTable(t *testing.T) {
 	}
 	for name, more := range map[string]item{
 		"no version": {"record": text("[]")},
+		"no list":    {"number": whole(1), "record": text("null")},
 		"no forms":   {"number": whole(1), "record": text(`[{"id":"x","kind":"upstream","target":"shop"}]`)},
 		"new field":  {"number": whole(1), "record": text(`[{"id":"x","kind":"upstream","target":"shop","forms":[{"name":"shop"}],"scope":"x"}]`)},
 	} {
@@ -176,12 +310,45 @@ func TestDamagedTable(t *testing.T) {
 		t.Errorf("a total without a number: %+v", l)
 	}
 	r.ID = "b"
-	if err := s.Reserve(ctx, r, 100, 1); err == nil {
-		t.Error("a damaged total opened the limit anew")
+	if err := s.Reserve(ctx, r, 100, 1); !errors.Is(err, errDamaged) {
+		t.Errorf("a total without a number: %v", err)
 	}
-	put(key(pkMeta, skActive), nil)
-	if r, err := s.Active(ctx); err == nil {
-		t.Errorf("an active revision without a number: %+v", r)
+	for name, more := range map[string]item{"no number": nil, "no such revision": {"number": whole(7)}} {
+		put(key(pkMeta, skActive), more)
+		if r, err := s.Active(ctx); err == nil {
+			t.Errorf("an active revision with %s: %+v", name, r)
+		}
+	}
+
+	// A reservation that lost a part of itself must not look free.
+	whole := func() item {
+		i, err := held(&Reservation{Reservation: r, Held: true, Outcome: core.Done})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	r.Counter = "others"
+	for name, change := range map[string]func(item){
+		"no standing":      func(i item) { delete(i, "held") },
+		"another standing": func(i item) { i["held"] = text("released") },
+		"no content":       func(i item) { i["record"] = text("null") },
+		"another ID":       func(i item) { i["record"] = text(strings.Replace(textOf(i, "record"), `"id":"b"`, `"id":"c"`, 1)) },
+		"no attempt": func(i item) {
+			i["record"] = text(strings.Replace(textOf(i, "record"), `"attempt":"1"`, `"attempt":""`, 1))
+		},
+	} {
+		i := whole()
+		change(i)
+		put(i, nil)
+		next := r
+		next.Attempt = "2"
+		if err := s.Reserve(ctx, next, 100, 1); !errors.Is(err, errDamaged) {
+			t.Errorf("a reservation with %s: %v", name, err)
+		}
+		if earlier, err := s.Earlier(ctx, "b", "2"); !errors.Is(err, errDamaged) {
+			t.Errorf("a reservation with %s: earlier %v %v", name, earlier, err)
+		}
 	}
 }
 

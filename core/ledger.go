@@ -96,7 +96,8 @@ type Ledger interface {
 	// the store, after which the reservation may or may not be there. The same attempt again changes nothing and is no
 	// error, so a write whose answer was lost can be repeated.
 	Reserve(ctx context.Context, r Reservation, max, suspensions int64) error
-	// Settle writes down how the attempt ended, if it still holds the reservation. NotDone gives the amount back.
+	// Settle writes down how the attempt ended, if it still holds the reservation. NotDone gives the amount back, also
+	// when the reservation reaches the store only after that.
 	Settle(ctx context.Context, id, attempt string, o Outcome) error
 	// Earlier says whether an attempt other than the given one may have reached the vendor.
 	Earlier(ctx context.Context, id, attempt string) (bool, error)
@@ -145,12 +146,23 @@ func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) 
 		return Reservation{}, RefuseStatus("operation-missing", 400)
 	}
 	id, counter, about := d.identity(g)
+	size := 0
+	for name, value := range about {
+		size += len(name) + len(value)
+	}
+	if size > maxAbout {
+		return Reservation{}, RefuseStatus("operation-too-large", http.StatusRequestEntityTooLarge)
+	}
 	return Reservation{
 		ID: id, Attempt: rand.Text(), Counter: counter,
 		Day: now.In(g.Daily.zone).Format(time.DateOnly), Amount: amount, About: about,
 		Principal: d.Principal, Upstream: d.Upstream, Grant: d.Grant, Call: d.CallID, At: now.UTC(), Until: now.UTC().Add(patience),
 	}, nil
 }
+
+// maxAbout leaves a stored reservation far below the 400 KB of a record in DynamoDB, even when JSON escapes every byte.
+// One that fits only until its outcome is added could never be settled.
+const maxAbout = 16 << 10
 
 // plainKey bounds what a caller can write into the state.
 var plainKey = regexp.MustCompile(`^[A-Za-z0-9._:/+=-]{8,128}$`)

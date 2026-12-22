@@ -89,14 +89,22 @@ func (s *Dynamo) live(ctx context.Context) error {
 	return err
 }
 
-// lives says whether the instance has written lately. One that has not may only be cut off from the table.
-func (s *Dynamo) lives(ctx context.Context, instance string) (bool, error) {
+// lives says whether the instance has written lately. One that has not may only be cut off from the table, so silent is
+// the condition that it has not come back by the time of a change.
+func (s *Dynamo) lives(ctx context.Context, instance string) (lives bool, silent step, _ error) {
 	i, err := s.get(ctx, pkInstance, instance)
 	if err != nil {
-		return false, err
+		return false, step{}, err
 	}
 	seen, err := wholeOf(i, "seen")
-	return time.Since(time.Unix(seen, 0)) < silence, err
+	if err != nil {
+		return false, step{}, err
+	}
+	condition, values := "attribute_not_exists(pk)", item(nil)
+	if i != nil {
+		condition, values = "seen = :seen", item{":seen": whole(seen)}
+	}
+	return time.Since(time.Unix(seen, 0)) < silence, s.check(key(pkInstance, instance), condition, values, errAgain), nil
 }
 
 type item = map[string]types.AttributeValue
@@ -111,6 +119,7 @@ const (
 	pkAudit       = "audit"
 	pkReservation = "reservation"
 	pkInstance    = "instance"
+	pkCancelled   = "cancelled"
 	pkDay         = "day/"
 	skTotal       = "total/"
 	skTaken       = "taken/"
@@ -210,6 +219,8 @@ func (s *Dynamo) query(ctx context.Context, in *dynamodb.QueryInput, limit int, 
 type step struct {
 	write types.TransactWriteItem
 	fails error
+	// judge finds the error in what the table has, where that may also be damaged.
+	judge func(old item) error
 }
 
 // errAgain means that somebody else was faster and the change has to be made anew from what is there now.
@@ -223,7 +234,27 @@ func (s *Dynamo) put(i item, condition string, values item, fails error) step {
 	if len(values) > 0 {
 		p.ExpressionAttributeValues = values
 	}
-	return step{types.TransactWriteItem{Put: p}, fails}
+	return step{write: types.TransactWriteItem{Put: p}, fails: fails}
+}
+
+// check only looks at a record.
+func (s *Dynamo) check(key item, condition string, values item, fails error) step {
+	c := &types.ConditionCheck{TableName: s.table, Key: key, ConditionExpression: aws.String(condition)}
+	if len(values) > 0 {
+		c.ExpressionAttributeValues = values
+	}
+	return step{write: types.TransactWriteItem{ConditionCheck: c}, fails: fails}
+}
+
+// named stands for an attribute whose name the table reserves for itself.
+func (x step) named(name, attribute string) step {
+	names := map[string]string{name: attribute}
+	if x.write.Put != nil {
+		x.write.Put.ExpressionAttributeNames = names
+	} else {
+		x.write.ConditionCheck.ExpressionAttributeNames = names
+	}
+	return x
 }
 
 // expect is a condition on a counter; 0 stands for one that is not there yet.
@@ -244,19 +275,19 @@ func (s *Dynamo) raise(name string, from int64, more item, fails error) step {
 	condition, values := expect(from)
 	p := s.put(i, condition, values, fails)
 	if from > 0 {
-		p.write.Put.ExpressionAttributeNames = map[string]string{"#n": "number"}
+		p = p.named("#n", "number")
 	}
 	return p
 }
 
 // unchanged only looks at a counter.
 func (s *Dynamo) unchanged(name string, from int64, fails error) step {
-	c := &types.ConditionCheck{TableName: s.table, Key: key(pkMeta, name)}
 	condition, values := expect(from)
-	if c.ConditionExpression = aws.String(condition); from > 0 {
-		c.ExpressionAttributeValues, c.ExpressionAttributeNames = values, map[string]string{"#n": "number"}
+	c := s.check(key(pkMeta, name), condition, values, fails)
+	if from > 0 {
+		c = c.named("#n", "number")
 	}
-	return step{types.TransactWriteItem{ConditionCheck: c}, fails}
+	return c
 }
 
 // commit writes all or nothing. The first step whose condition does not hold says why nothing was written.
@@ -274,6 +305,9 @@ func (s *Dynamo) commit(ctx context.Context, steps ...step) error {
 	for n, r := range cancelled.CancellationReasons {
 		switch aws.ToString(r.Code) {
 		case "ConditionalCheckFailed":
+			if steps[n].judge != nil {
+				return steps[n].judge(r.Item)
+			}
 			return steps[n].fails
 		case "TransactionConflict", "ProvisionedThroughputExceeded", "ThrottlingError":
 			again = true
@@ -323,7 +357,11 @@ func (s *Dynamo) Active(ctx context.Context) (*Revision, error) {
 	if err != nil || n == 0 {
 		return nil, err
 	}
-	return s.Revision(ctx, int(n))
+	r, err := s.Revision(ctx, int(n))
+	if err == nil && r == nil {
+		err = fmt.Errorf("%w: there is no revision %d", errDamaged, n)
+	}
+	return r, err
 }
 
 func (s *Dynamo) Revision(ctx context.Context, n int) (*Revision, error) {
@@ -337,6 +375,9 @@ func (s *Dynamo) Revision(ctx context.Context, n int) (*Revision, error) {
 	r, err := read[Revision](i)
 	if err != nil || r == nil {
 		return nil, err
+	}
+	if r.ID != n {
+		return nil, fmt.Errorf("%w: revision %d", errDamaged, n)
 	}
 	// Beside it, so a list of revisions does not read all specs.
 	if i, err = s.get(ctx, pkSpec, order(uint64(n))); err != nil {
@@ -416,6 +457,9 @@ func (s *Dynamo) Suspensions(ctx context.Context) ([]core.Suspension, int64, err
 	list := []core.Suspension{}
 	if i != nil {
 		err := core.DecodeJSON([]byte(textOf(i, "record")), &list)
+		if list == nil {
+			err = cmp.Or(err, errDamaged)
+		}
 		if err := understood(err, list...); err != nil {
 			return nil, 0, err
 		}
@@ -478,29 +522,32 @@ func held(r *Reservation) (item, error) {
 	if err != nil {
 		return nil, err
 	}
-	i["attempt"] = text(r.Attempt)
-	if r.Held {
-		i["held"] = text("yes")
-	}
-	if r.ReleasedBy != "" {
-		i["released"] = text("yes")
-	}
+	i["held"] = text(standing(r))
 	return i, nil
 }
 
+// standing is never absent, so a reservation that has lost it does not look like one that was given back.
+func standing(r *Reservation) string {
+	switch {
+	case r.Held:
+		return "yes"
+	case r.ReleasedBy != "":
+		return "released"
+	}
+	return "no"
+}
+
 // total changes a day's sum.
-func (s *Dynamo) total(r *core.Reservation, amount int64, condition string, values item, fails error) step {
+func (s *Dynamo) total(r *core.Reservation, amount int64, condition string, values item, judge func(item) error) step {
 	u := &types.Update{
-		TableName: s.table, Key: key(pkDay+r.Day, skTotal+r.Counter), UpdateExpression: aws.String("ADD taken :amount"),
+		TableName: s.table, ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld, Key: key(pkDay+r.Day, skTotal+r.Counter), UpdateExpression: aws.String("ADD taken :amount"),
 		ExpressionAttributeValues: item{":amount": whole(amount)},
 	}
 	for k, v := range values {
 		u.ExpressionAttributeValues[k] = v
 	}
-	if condition != "" {
-		u.ConditionExpression = aws.String(condition)
-	}
-	return step{types.TransactWriteItem{Update: u}, fails}
+	u.ConditionExpression = aws.String(condition)
+	return step{write: types.TransactWriteItem{Update: u}, judge: judge}
 }
 
 func (s *Dynamo) Reserve(ctx context.Context, r core.Reservation, limit, suspensions int64) error {
@@ -511,17 +558,24 @@ func (s *Dynamo) Reserve(ctx context.Context, r core.Reservation, limit, suspens
 	if err != nil {
 		return err
 	}
+	over := func(old item) error {
+		if _, err := wholeOf(old, "taken"); err != nil {
+			return fmt.Errorf("%w: the total of %s on %s", errDamaged, r.Counter, r.Day)
+		}
+		return core.ErrOverLimit
+	}
 	return retry(ctx, func() error {
 		err := s.commit(ctx,
 			s.unchanged(skSuspensions, suspensions, core.ErrSuspensionsChanged),
-			s.put(i, "attribute_not_exists(held) AND attribute_not_exists(released)", nil, core.ErrHeld),
-			s.total(&r, r.Amount, "attribute_not_exists(pk) OR taken BETWEEN :zero AND :room", item{":zero": whole(0), ":room": whole(limit - r.Amount)}, core.ErrOverLimit),
+			s.check(key(pkCancelled, r.Attempt), "attribute_not_exists(pk)", nil, errCancelled),
+			s.put(i, "attribute_not_exists(pk) OR held = :no", item{":no": text("no")}, core.ErrHeld),
+			s.total(&r, r.Amount, "attribute_not_exists(pk) OR taken BETWEEN :zero AND :room", item{":zero": whole(0), ":room": whole(limit - r.Amount)}, over),
 			// The day's list. A reservation that moves to another day stays in the old list, and Limits leaves it out.
 			s.put(key(pkDay+r.Day, skTaken+r.ID), "", nil, nil),
 		)
 		if errors.Is(err, core.ErrHeld) || errors.Is(err, core.ErrSuspensionsChanged) {
 			// It may be this very attempt, whose answer was lost.
-			if old, failed := s.reservation(ctx, r.ID); failed != nil || old != nil && old.Held && old.Attempt == r.Attempt {
+			if old, _, failed := s.reservation(ctx, r.ID); failed != nil || old != nil && old.Held && old.Attempt == r.Attempt {
 				return failed
 			}
 		}
@@ -529,41 +583,75 @@ func (s *Dynamo) Reserve(ctx context.Context, r core.Reservation, limit, suspens
 	})
 }
 
-func (s *Dynamo) reservation(ctx context.Context, id string) (*Reservation, error) {
+// errCancelled: the reservation came to the table after its call had been given up.
+var errCancelled = errors.New("the attempt was cancelled")
+
+// cancel keeps a reservation of the attempt that is still on its way from ever taking anything. A request to the table
+// is refused some minutes after it was signed, so a day is more than enough.
+func (s *Dynamo) cancel(ctx context.Context, attempt string) error {
+	i := key(pkCancelled, attempt)
+	i["expires"] = whole(time.Now().Add(24 * time.Hour).Unix())
+	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
+	return err
+}
+
+// reservation is nil when there is none. Stored is its record as the table has it, for the condition of a change.
+func (s *Dynamo) reservation(ctx context.Context, id string) (r *Reservation, stored string, _ error) {
 	i, err := s.get(ctx, pkReservation, id)
-	if err != nil {
-		return nil, err
+	if err != nil || i == nil {
+		return nil, "", err
 	}
-	return read[Reservation](i)
+	if r, err = read[Reservation](i); err != nil {
+		return nil, "", err
+	}
+	if !r.sound(id) || textOf(i, "held") != standing(r) {
+		return nil, "", fmt.Errorf("%w: reservation %s", errDamaged, id)
+	}
+	return r, textOf(i, "record"), nil
 }
 
-// replace writes a reservation that the same attempt still holds.
-func (s *Dynamo) replace(i item, attempt string) step {
-	return s.put(i, "attribute_exists(held) AND attempt = :attempt", item{":attempt": text(attempt)}, errAgain)
+// replace writes a reservation over the one that was read.
+func (s *Dynamo) replace(i item, stored string) step {
+	return s.put(i, "#r = :stored", item{":stored": text(stored)}, errAgain).named("#r", "record")
 }
 
-// free takes a held reservation out of its day's total, if the same attempt still holds it.
-func (s *Dynamo) free(r *Reservation) ([]step, error) {
+// free takes a held reservation out of its day's total.
+func (s *Dynamo) free(r *Reservation, stored string) ([]step, error) {
 	r.Held = false
 	i, err := held(r)
 	if err != nil {
 		return nil, err
 	}
 	return []step{
-		s.replace(i, r.Attempt),
-		s.total(&r.Reservation, -r.Amount, "taken >= :least", item{":least": whole(r.Amount)}, errDamaged),
+		s.replace(i, stored),
+		s.total(&r.Reservation, -r.Amount, "taken >= :least", item{":least": whole(r.Amount)}, func(item) error { return errDamaged }),
 	}, nil
 }
 
 func (s *Dynamo) Settle(ctx context.Context, id, attempt string, o core.Outcome) error {
+	cancelled := false
 	return retry(ctx, func() error {
-		r, err := s.reservation(ctx, id)
-		if err != nil || r == nil || !r.Held || r.Attempt != attempt {
+		r, stored, err := s.reservation(ctx, id)
+		if err != nil {
 			return err
+		}
+		if r == nil || r.Attempt != attempt {
+			if o != core.NotDone || cancelled {
+				return nil
+			}
+			// Its write may still be on the way. After this it cannot come, and what came before is there to be read.
+			if err := s.cancel(ctx, attempt); err != nil {
+				return err
+			}
+			cancelled = true
+			return errAgain
+		}
+		if !r.Held {
+			return nil
 		}
 		r.Outcome = o
 		if o == core.NotDone {
-			steps, err := s.free(r)
+			steps, err := s.free(r, stored)
 			if err != nil {
 				return err
 			}
@@ -573,18 +661,18 @@ func (s *Dynamo) Settle(ctx context.Context, id, attempt string, o core.Outcome)
 		if err != nil {
 			return err
 		}
-		return s.commit(ctx, s.replace(i, attempt))
+		return s.commit(ctx, s.replace(i, stored))
 	})
 }
 
 func (s *Dynamo) Earlier(ctx context.Context, id, attempt string) (bool, error) {
-	r, err := s.reservation(ctx, id)
+	r, _, err := s.reservation(ctx, id)
 	return r != nil && r.Attempt != attempt && (r.Held || r.ReleasedBy != ""), err
 }
 
 func (s *Dynamo) Release(ctx context.Context, id, attempt, by, reason string) error {
 	return retry(ctx, func() error {
-		r, err := s.reservation(ctx, id)
+		r, stored, err := s.reservation(ctx, id)
 		if err != nil {
 			return err
 		}
@@ -594,15 +682,18 @@ func (s *Dynamo) Release(ctx context.Context, id, attempt, by, reason string) er
 		if err := r.releasable(attempt, time.Now()); err != nil {
 			return err
 		}
-		if r.Outcome == "" {
-			if lives, err := s.lives(ctx, r.Instance); err != nil || lives {
-				return cmp.Or(err, ErrRunning)
-			}
-		}
 		r.ReleasedBy, r.Reason = by, reason
-		steps, err := s.free(r)
+		steps, err := s.free(r, stored)
 		if err != nil {
 			return err
+		}
+		// Whether this instance itself still has the call was asked before.
+		if r.Outcome == "" && r.Instance != s.instance {
+			lives, silent, err := s.lives(ctx, r.Instance)
+			if err != nil || lives {
+				return cmp.Or(err, ErrRunning)
+			}
+			steps = append(steps, silent)
 		}
 		return s.audited(ctx, AuditRecord{Actor: by, Action: "release", Target: ReleaseTarget(id, attempt), Result: "ok", Reason: reason}, steps...)
 	})
@@ -628,7 +719,7 @@ func (s *Dynamo) Limits(ctx context.Context, day string) (*Limits, error) {
 		return nil, err
 	}
 	for _, id := range taken {
-		r, err := s.reservation(ctx, id)
+		r, _, err := s.reservation(ctx, id)
 		if err != nil {
 			return nil, err
 		}
