@@ -23,10 +23,14 @@ type Decision struct {
 	origin     string
 	identities []Identity
 	pattern    string
-	sentAt     time.Time
-	answerMs   int64
-	masked     bool
-	broken     string // why an answer that had begun was not finished
+	operation  string
+	// limited is the grant whose daily limit the call takes from, suspensions the version the call was judged by.
+	limited     *Grant
+	suspensions int64
+	sentAt      time.Time
+	answerMs    int64
+	masked      bool
+	broken      string // why an answer that had begun was not finished
 }
 
 // Call is an allowed request on its way out. Auth modules add credentials to it; after the last of them nothing
@@ -34,6 +38,8 @@ type Decision struct {
 type Call struct {
 	*Decision
 	Header http.Header
+	// Body is what the vendor gets, for a format with the signature inside.
+	Body []byte
 
 	sensitive []string
 }
@@ -53,4 +59,11 @@ type Auth interface {
 	Owns() []string
 	// Apply runs before anything is sent, so its error means the call was not sent.
 	Apply(ctx context.Context, call *Call) error
+}
+
+// AnswerReader is an Auth that must see the whole answer before the caller does, such as to verify it.
+type AnswerReader interface {
+	// Answer returns the body for the caller. Refused means a proof that the vendor did not carry the call out. An error
+	// withholds the answer; the call may still have taken effect.
+	Answer(ctx context.Context, call *Call, res *http.Response, body []byte) (out []byte, refused bool, err error)
 }

@@ -152,7 +152,11 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 			return Refuse(v.Reason)
 		}
 	}
-	d.pattern = s.Spec.Grants[d.Grant].Path
+	grant := s.Spec.Grants[d.Grant]
+	d.pattern, d.operation = grant.Path, grant.Operation
+	if grant.Daily != nil {
+		d.limited = grant
+	}
 	release()
 	if ctx.Err() != nil {
 		w.received = false // the connection has met the deadline and is of no more use

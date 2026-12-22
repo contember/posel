@@ -97,7 +97,9 @@ func TestStopWaitsForTheSend(t *testing.T) {
 	answer := serve(a)
 	<-atSend.reached
 	confirmed := make(chan int, 1)
-	go func() { confirmed <- a.SetSuspensions([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}}) }()
+	go func() {
+		confirmed <- a.SetSuspensions([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}}, 1)
+	}()
 	select {
 	case <-confirmed:
 		t.Fatal("confirmed while the call could still be written")
@@ -107,7 +109,7 @@ func TestStopWaitsForTheSend(t *testing.T) {
 	if left := <-confirmed; left != 0 {
 		t.Errorf("%d calls left", left)
 	}
-	if w := <-answer; w.Header().Get(HeaderResult) != string(NotSent) || w.Header().Get(HeaderReason) != "suspended" {
+	if w := <-answer; w.Header().Get(HeaderResult) != string(Refused) || w.Header().Get(HeaderReason) != "suspended" {
 		t.Errorf("%d %v", w.Code, w.Header())
 	}
 }

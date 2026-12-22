@@ -30,7 +30,7 @@ Every answer of Posel has `X-Posel-Result`:
 
 ## Time limits
 
-- `answerTimeout` of an upstream (30 seconds by default) covers the whole way to the vendor's answer: the credential, the connection, the upload and the wait. After that it is the longest silence in the middle of the answer. A stream that keeps going has no limit.
+- `answerTimeout` of an upstream (30 seconds by default) covers the whole way to the vendor's answer: the credential, the connection, the upload and the wait. After that it is the longest silence in the middle of the answer. A stream that keeps going has no limit. An answer that Posel must verify has to be here whole within the limit. Keep the limit below the application's own, so the application gets Posel's result and not its own timeout.
 - `callerTimeout` of the bootstrap (30 seconds by default) is how long a caller may take to send its whole request, or to accept a part of the answer.
 
 ## Two files
@@ -64,6 +64,49 @@ Revisions, suspensions and the audit are in one file. One process can have it op
 - `refresh` fails when any of the secrets could not be read. The last value stays in use.
 - `audit` and `revisions` list the newest first, 100 at a time; `--before` continues.
 
+## Daily limits
+
+A grant can bound the sum of an amount over one day:
+
+```yaml
+daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], timeZone: Europe/Prague}
+```
+
+`amount` is the field with a whole number, such as minor units. `once` names the fields that identify one operation. `by` splits the total, for example by merchant when each has its own currency. The day starts at midnight in `timeZone`, UTC when it is absent.
+
+The amount is reserved after the request is signed and before it is sent. One transaction checks that no suspension has changed since the call was judged, that the operation is new and that the total stays within `max`.
+
+| What happened | The amount | The same operation again |
+|---|---|---|
+| nothing was sent | returned | is sent |
+| the vendor proved that it refused | returned | is sent |
+| the vendor carried it out | stays | `maybe-sent`, `already-sent` |
+| the outcome is unknown: a timeout, a cut, an answer that cannot be verified, a crash of Posel | stays | `maybe-sent`, `already-sent` |
+| an operator released it | returned | `maybe-sent`, `already-sent` |
+
+A repeated operation is not sent again, whatever its amount. It is not reported as `refused`, because an earlier attempt may have reached the vendor. Look the payment up instead.
+
+The total belongs to the vendor's operation, not to the names in the spec. Renaming a grant or an upstream, a new revision and a restart do not start it anew. Changing `amount`, `once`, `by`, `timeZone`, the path or the origin may, and the plan says so for the fields of `daily`.
+
+An operator who has seen at the vendor that an operation did not happen takes its amount out of the total. The audit keeps who did it and why:
+
+```bash
+posel limits 2026-03-01
+posel release <reservation> --reason "not in the vendor's portal"
+```
+
+A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. The audit has that too.
+
+When the state file cannot be written, calls with a daily limit are refused as `state-unavailable` and nothing is sent. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
+
+## GP webpay
+
+`body: {module: gpwebpay}` reads an unsigned SOAP envelope of `processRefund`, `getPaymentStatus` or `getPaymentDetail` into fields that a grant judges. `auth: [{module: gpwebpay, …}]` then writes a new envelope from exactly those fields and signs it with the key of the merchant it names. The application's own XML never reaches the gateway. An envelope that already has a signature is refused.
+
+Only an answer that the gateway signed for the same `messageId` is passed on, written anew from the signed fields and with the gateway's signature. Anything else ends as `maybe-sent`, `answer-unverified`. A signed fault with a code that means "not carried out" returns the amount to the day's total.
+
+See `examples/gpwebpay.yaml`.
+
 ## The end of the process
 
 On SIGTERM Posel takes no new connections and lets running calls finish for `gracePeriod` (20 seconds by default). A call that is still running then, or still being received, ends as `maybe-sent` or `not-sent` with the reason `stopping`. The platform must wait longer than `gracePeriod` plus 5 seconds before it kills the process.
@@ -73,7 +116,7 @@ On SIGTERM Posel takes no new connections and lets running calls finish for `gra
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
 - Masking covers the usual spellings of a credential. A vendor that wants to give the credential away in another form can.
 - Compressed answers are refused, because a credential in one could not be masked.
-- Bodies are JSON only, up to 64 KiB unless the upstream sets `maxBody`, with at most 10,000 values and names of at most 256 bytes. The whole body is read before the call is sent.
+- Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
 - `Range` is not passed on. A credential the vendor echoes could be read in two halves, and neither would be masked.
 - An upstream is recognized by its origin. One apply that changes both its name and its origin leaves a suspension behind.
 - A suspended grant does not cover a new grant that allows the same call by another path. Suspend the upstream or the principal for that.

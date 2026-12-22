@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	_ "time/tzdata" // days of limits, also where the system has no time zones
 
 	"github.com/spf13/cobra"
 
 	"github.com/contember/posel/manage"
 	_ "github.com/contember/posel/modules/bearer"
+	_ "github.com/contember/posel/modules/gpwebpay"
 	_ "github.com/contember/posel/modules/identity"
 	_ "github.com/contember/posel/modules/provider"
 	"github.com/contember/posel/server"

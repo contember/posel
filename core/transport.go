@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,7 +25,9 @@ type transport struct {
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
-	timeout       time.Duration
+	// readers need the whole answer before the caller gets any of it.
+	readers []AnswerReader
+	timeout time.Duration
 }
 
 func newTransport(ctx *Context, u *Upstream) (*transport, error) {
@@ -46,6 +49,9 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 			return nil, err
 		}
 		t.auths = append(t.auths, auth)
+		if reader, ok := auth.(AnswerReader); ok {
+			t.readers = append(t.readers, reader)
+		}
 	}
 	return t, nil
 }
@@ -87,11 +93,12 @@ func (t *transport) outgoingHeader(in http.Header) http.Header {
 }
 
 // send carries out the decision. The answer's body must be closed; its header is safe to pass on and its body is
-// masked. One limit covers everything up to the answer's header, a slow upload included. It ends the call by cancel.
+// masked. One limit covers everything up to the answer's header, a slow upload included, or up to its end when a module
+// must read it whole. It ends the call by cancel.
 func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d *Decision, header http.Header) (*http.Response, error) {
 	limit := time.AfterFunc(t.timeout, func() { cancel(FailBeforeSend("timeout")) })
 	defer limit.Stop()
-	call := &Call{Decision: d, Header: t.outgoingHeader(header)}
+	call := &Call{Decision: d, Header: t.outgoingHeader(header), Body: d.Body}
 	for _, a := range t.auths {
 		if err := a.Apply(ctx, call); err != nil {
 			var f *Failure
@@ -103,6 +110,24 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 			return nil, f
 		}
 	}
+	// A slow secret may have taken a while. The reservation is refused when the stops have changed since this check.
+	if f := t.app.brake.check(d); f != nil {
+		return nil, f
+	}
+	giveBack, f := t.app.reserve(ctx, d)
+	if f != nil {
+		return nil, f
+	}
+	res, refused, err := t.exchange(ctx, call, limit)
+	// Whatever is not proven keeps its place in the day's total: a cut, a timeout and an answer nobody can read.
+	if refused || err != nil && AsFailure(err).Result == NotSent {
+		giveBack()
+	}
+	return res, err
+}
+
+// exchange sends the finished call. Refused means a proof that the vendor did not carry it out.
+func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer) (_ *http.Response, refused bool, _ error) {
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 
@@ -115,7 +140,7 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 	}
 	out, err := http.NewRequestWithContext(ctx, call.Method, t.origin.String()+call.Target.Raw, nil)
 	if err != nil {
-		return nil, FailBeforeSend("internal")
+		return nil, false, FailBeforeSend("internal")
 	}
 	out.Header, out.Body, out.ContentLength, out.GetBody = call.Header, body, int64(len(call.Body)), nil
 
@@ -127,14 +152,9 @@ func (t *transport) send(ctx context.Context, cancel context.CancelCauseFunc, d 
 	res, err := connection.RoundTrip(out)
 	call.answerMs = time.Since(call.sentAt).Milliseconds()
 	if err != nil {
-		return nil, classify(ctx, err, connected.Load())
+		return nil, false, classify(ctx, err, connected.Load())
 	}
-	if !limit.Stop() {
-		res.Body.Close()
-		return nil, FailAfterSend("timeout")
-	}
-	res.Body = &patient{res.Body, limit, t.timeout}
-	return t.answer(call, res)
+	return t.answer(ctx, call, res, limit)
 }
 
 type onlyReader struct{ io.Reader }
@@ -166,10 +186,13 @@ var dropped = []string{
 	"Alt-Svc", "Set-Cookie",
 }
 
-func (t *transport) answer(call *Call, res *http.Response) (*http.Response, error) {
-	fail := func(reason string) (*http.Response, error) {
+// maxReadAnswer bounds an answer that a module must see whole.
+const maxReadAnswer = 1 << 20
+
+func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, limit *time.Timer) (_ *http.Response, refused bool, _ error) {
+	fail := func(reason string) (*http.Response, bool, error) {
 		res.Body.Close()
-		return nil, FailAfterSend(reason)
+		return nil, false, FailAfterSend(reason)
 	}
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return fail("unexpected-upgrade")
@@ -190,6 +213,36 @@ func (t *transport) answer(call *Call, res *http.Response) (*http.Response, erro
 			delete(res.Header, name)
 		}
 	}
+	if t.readers != nil {
+		body, err := io.ReadAll(io.LimitReader(res.Body, maxReadAnswer+1))
+		switch {
+		case ctx.Err() != nil:
+			return fail(CutReason(ctx))
+		case err != nil:
+			return fail("answer-cut")
+		case len(body) > maxReadAnswer:
+			return fail("answer-too-large")
+		}
+		// From here on the limit must not take away an answer that is already here.
+		if !limit.Stop() {
+			return fail("timeout")
+		}
+		res.Body.Close()
+		for _, reader := range t.readers {
+			var no bool
+			if body, no, err = reader.Answer(ctx, call, res, body); err != nil {
+				return nil, false, err
+			}
+			refused = refused || no
+		}
+		res.Body, res.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+		res.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	} else {
+		if !limit.Stop() {
+			return fail("timeout")
+		}
+		res.Body = &patient{res.Body, limit, t.timeout}
+	}
 	patterns := maskPatterns(call.sensitive)
 	found := func() { call.masked = true }
 	for _, values := range res.Header {
@@ -201,7 +254,7 @@ func (t *transport) answer(call *Call, res *http.Response) (*http.Response, erro
 		}
 	}
 	res.Body = newMaskReader(res.Body, patterns, found)
-	return res, nil
+	return res, refused, nil
 }
 
 // patient ends the call when the vendor falls silent in the middle of its answer.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/contember/posel/core"
 	"github.com/contember/posel/manage"
+	"github.com/contember/posel/state"
 )
 
 const (
@@ -22,11 +23,11 @@ const (
 	lastWords = 2 * time.Second
 )
 
-func newApp(b *Bootstrap, logs io.Writer) (*core.App, *slog.Logger, error) {
+func newApp(b *Bootstrap, ledger core.Ledger, logs io.Writer) (*core.App, *slog.Logger, error) {
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: b.LogLevel}))
 	app, err := core.New(core.Config{
 		Providers: b.Providers, Refresh: time.Duration(b.Secrets.Refresh), MaxStale: time.Duration(b.Secrets.MaxStaleness), Network: b.Network,
-		CallerTimeout: time.Duration(b.CallerTimeout),
+		CallerTimeout: time.Duration(b.CallerTimeout), Ledger: ledger,
 	}, logger)
 	return app, logger, err
 }
@@ -45,7 +46,7 @@ func readSpec(path string) (*core.Spec, error) {
 
 // Check says whether an instance would start with these settings. It reads no secret and opens no port.
 func Check(b *Bootstrap, logs io.Writer) error {
-	app, _, err := newApp(b, logs)
+	app, _, err := newApp(b, nil, logs)
 	if err != nil {
 		return err
 	}
@@ -72,7 +73,17 @@ func Check(b *Bootstrap, logs io.Writer) error {
 
 // Run serves until the context ends, then lets the running calls finish.
 func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
-	app, logger, err := newApp(b, logs)
+	var store state.Store
+	var ledger core.Ledger
+	if b.Management != nil {
+		file, failed := state.OpenFile(b.Management.State)
+		if failed != nil {
+			return failed
+		}
+		defer func() { err = errors.Join(err, file.Close()) }()
+		store, ledger = file, file
+	}
+	app, logger, err := newApp(b, ledger, logs)
 	if err != nil {
 		return err
 	}
@@ -81,21 +92,12 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 	failed := make(chan error, 2)
 	var management *listener
 	if m := b.Management; m != nil {
-		store, err := manage.OpenStore(m.State)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if e := store.Close(); err == nil {
-				err = e
-			}
-		}()
 		controller, err := manage.NewController(app, store, m.Roles, logger)
 		if err != nil {
 			return fmt.Errorf("management: %w", err)
 		}
 		// Before any port is open, so no call can slip past a stored suspension.
-		if err := controller.Restore(); err != nil {
+		if err := controller.Restore(ctx); err != nil {
 			return err
 		}
 		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger, b.CallerTimeout)

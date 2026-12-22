@@ -1,0 +1,38 @@
+# Card refunds and payment lookups through the GP webpay WS API, with a limit for one refund and for one day.
+# Both go to one address; the operation is inside the signed message.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  cards:
+    origin: https://cards.example.com
+    auth:
+      - module: gpwebpay
+        merchants:
+          MERCHANT-A: {key: "file://merchant-a#key", passphrase: "file://merchant-a#passphrase"}
+        gatewayCertificate: "file://gateway"
+    body: {module: gpwebpay}
+    answerTimeout: 8s # below the application's own limit
+grants:
+  refund:
+    principal: web
+    upstream: cards
+    method: POST
+    path: /pay-ws/v1/PaymentService
+    operation: processRefund
+    fields:
+      messageId: {}
+      provider: {in: ["0100"]}
+      merchantNumber: {in: [MERCHANT-A]}
+      paymentNumber: {pattern: '\d{1,15}'}
+      amount: {min: 1, max: 1000000}
+    daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], timeZone: Europe/Prague}
+  lookup:
+    principal: web
+    upstream: cards
+    method: POST
+    path: /pay-ws/v1/PaymentService
+    operation: getPaymentDetail
+    fields: {messageId: {}, provider: {in: ["0100"]}, merchantNumber: {in: [MERCHANT-A]}, paymentNumber: {}}

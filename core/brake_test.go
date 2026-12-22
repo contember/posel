@@ -31,19 +31,19 @@ func TestBrakeCutsWhatItCovers(t *testing.T) {
 	defer done()
 	arriving, done := b.begin(t, nil)
 	defer done()
-	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}})
+	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}}, 1)
 	if stopped.Err() == nil || CutReason(stopped) != "suspended" || b.check(shop) == nil {
 		t.Error("the stopped upstream runs")
 	}
 	if running.Err() != nil || arriving.Err() != nil || b.check(bank) != nil {
 		t.Error("a stop of one upstream reached another")
 	}
-	b.set(nil)
+	b.set(nil, 1)
 	if b.check(shop) != nil {
 		t.Error("a lifted stop holds")
 	}
 	b.stop()
-	b.set(nil)
+	b.set(nil, 1)
 	if CutReason(running) != "stopping" || CutReason(arriving) != "stopping" || b.check(shop) == nil {
 		t.Error("the end of the process did not end the calls")
 	}
@@ -63,7 +63,7 @@ func TestStopBeforeTheDecision(t *testing.T) {
 	if b.check(d) != nil {
 		t.Fatal("stopped too early")
 	}
-	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}})
+	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}}, 1)
 	if f := b.decide(c, d); f == nil || f.Reason != "suspended" {
 		t.Fatalf("got %v", f)
 	}
@@ -80,7 +80,7 @@ func TestStopWaitsForItsCalls(t *testing.T) {
 		done()
 	})
 	stop := []Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}}}
-	if left := b.set(stop); left != 0 {
+	if left := b.set(stop, 1); left != 0 {
 		t.Fatalf("%d calls left", left)
 	}
 	select {
@@ -88,10 +88,10 @@ func TestStopWaitsForItsCalls(t *testing.T) {
 	default:
 		t.Fatal("confirmed while the call was running")
 	}
-	b.set(nil)
+	b.set(nil, 1)
 	_, done = b.begin(t, call("shop"))
 	defer done()
-	if left := b.set(stop); left != 1 {
+	if left := b.set(stop, 1); left != 1 {
 		t.Fatalf("%d calls left, want the one that hangs", left)
 	}
 }
@@ -182,7 +182,7 @@ func TestStopFollowsSeparateEdits(t *testing.T) {
 func TestExpiredStopHoldsNothing(t *testing.T) {
 	b := newBrake()
 	past, future := time.Now().Add(-time.Second), time.Now().Add(time.Hour)
-	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}, Expires: &past}, {Kind: "upstream", Forms: []Form{{Name: "bank"}}, Expires: &future}})
+	b.set([]Suspension{{Kind: "upstream", Forms: []Form{{Name: "shop"}}, Expires: &past}, {Kind: "upstream", Forms: []Form{{Name: "bank"}}, Expires: &future}}, 1)
 	if b.check(call("shop")) != nil || b.check(call("bank")) == nil {
 		t.Fatal("the end of a stop does not count")
 	}

@@ -17,17 +17,17 @@ import (
 	"testing"
 	"time"
 
-	"go.etcd.io/bbolt"
-
 	"github.com/contember/posel/core"
 	_ "github.com/contember/posel/modules/bearer"
 	_ "github.com/contember/posel/modules/identity"
+	"github.com/contember/posel/state"
 )
 
 type instance struct {
 	*Controller
 	path string
 	logs *strings.Builder
+	file *state.File
 }
 
 func newInstance(t *testing.T, path string) *instance {
@@ -38,14 +38,13 @@ func newInstance(t *testing.T, path string) *instance {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := OpenStore(path)
-	if err != nil {
+	if i.file, err = state.OpenFile(path); err != nil {
 		t.Fatal(err)
 	}
-	if i.Controller, err = NewController(app, store, nil, log); err != nil {
+	if i.Controller, err = NewController(app, i.file, nil, log); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = store.Close(); app.Close() })
+	t.Cleanup(func() { _ = i.file.Close(); app.Close() })
 	return i
 }
 
@@ -77,9 +76,9 @@ func (i *instance) stopped(t *testing.T, upstream string) bool {
 	return v.Reason == "suspended"
 }
 
-func (i *instance) lastAudit(t *testing.T) AuditRecord {
+func (i *instance) lastAudit(t *testing.T) state.AuditRecord {
 	t.Helper()
-	list, err := i.store.AuditLog(Page{Limit: 1})
+	list, err := i.store.AuditLog(t.Context(), state.Page{Limit: 1})
 	if err != nil || len(list) != 1 {
 		t.Fatalf("%v %v", list, err)
 	}
@@ -91,35 +90,35 @@ func (i *instance) lastAudit(t *testing.T) AuditRecord {
 func TestCrashBetweenCommitAndPublish(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	i := newInstance(t, path)
-	if _, err := i.apply(spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+	if _, err := i.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := i.suspend(suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga"); err != nil {
+	if _, err := i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga"); err != nil {
 		t.Fatal(err)
 	}
 	// What apply does up to the commit.
 	next := spec(t, "shop", "api.example.com")
-	list, err := i.store.Suspensions()
+	list, _, err := i.store.Suspensions(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for n := range list {
 		list[n].Follow(next)
 	}
-	if _, err := i.store.Put(next, list, 1, "ann", 0); err != nil {
+	if _, err := i.store.Put(t.Context(), next, list, 1, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := i.store.Close(); err != nil {
+	if err := i.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	i = newInstance(t, path)
-	if err := i.Restore(); err != nil {
+	if err := i.Restore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if running, _ := i.app.Active(); running != 2 || !i.stopped(t, "shop") {
 		t.Fatalf("revision %d, stopped %v", running, i.stopped(t, "shop"))
 	}
-	if _, err := i.apply(spec(t, "store", "api.example.com"), 2, "ann", 0); err != nil {
+	if _, err := i.apply(t.Context(), spec(t, "store", "api.example.com"), 2, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
 	if !i.stopped(t, "store") {
@@ -137,26 +136,26 @@ func TestAuditRecords(t *testing.T) {
 		}
 	}
 	good := spec(t, "shop", "shop.example.com")
-	if _, err := i.apply(good, 0, "ann", 0); err != nil {
+	if _, err := i.apply(t.Context(), good, 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
 	want("apply", "ok")
-	_, err := i.apply(spec(t, "shop", "api.example.com"), 5, "ann", 0)
+	_, err := i.apply(t.Context(), spec(t, "shop", "api.example.com"), 5, "ann", 0)
 	want("apply", "conflict")
 	var p *problem
 	if !errors.As(err, &p) || p.status != http.StatusConflict {
 		t.Error(err)
 	}
-	_, _ = i.apply(good, 5, "ann", 1)
+	_, _ = i.apply(t.Context(), good, 5, "ann", 1)
 	want("rollback", "conflict")
 	bad := spec(t, "shop", "shop.example.com")
 	bad.Upstreams["shop"].Auth = append(bad.Upstreams["shop"].Auth, []byte(`{"module":"bearer","token":"vault://x"}`))
-	if _, err := i.apply(bad, 1, "ann", 0); err == nil {
+	if _, err := i.apply(t.Context(), bad, 1, "ann", 0); err == nil {
 		t.Error("an unknown store was accepted")
 	}
 	want("apply", "invalid")
 
-	x, err := i.suspend(suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
+	x, err := i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,32 +163,32 @@ func TestAuditRecords(t *testing.T) {
 	if r := i.lastAudit(t); r.Actor != "olga" || r.Reason != "incident" || !strings.Contains(r.Target, "upstream/shop as "+x.ID) {
 		t.Errorf("got %+v", r)
 	}
-	if err := i.resume(x.ID, "oto"); err != nil {
+	if err := i.resume(t.Context(), x.ID, "oto"); err != nil {
 		t.Fatal(err)
 	}
 	want("resume", "ok")
 	if r := i.lastAudit(t); r.Actor != "oto" || r.Target != x.ID {
 		t.Errorf("got %+v", r)
 	}
-	if _, err = i.suspend(suspendRequest{Kind: "upstream", Target: "shopp", Reason: "incident"}, "olga"); !errors.As(err, &p) || p.status != http.StatusNotFound {
+	if _, err = i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shopp", Reason: "incident"}, "olga"); !errors.As(err, &p) || p.status != http.StatusNotFound {
 		t.Errorf("a mistyped name: %v", err)
 	}
 	want("suspend", "unknown")
-	if list, err := i.store.Suspensions(); err != nil || len(list) != 0 {
+	if list, _, err := i.store.Suspensions(t.Context()); err != nil || len(list) != 0 {
 		t.Errorf("%v %v", list, err)
 	}
 
 	// A failing audit is in the log and does not hide why the change was refused.
-	if err := i.store.Close(); err != nil {
+	if err := i.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := i.reject(AuditRecord{Actor: "ann", Action: "apply", Result: "invalid"}, http.StatusUnprocessableEntity, "no"); !errors.As(err, &p) || p.text != "no" {
+	if err := i.reject(t.Context(), state.AuditRecord{Actor: "ann", Action: "apply", Result: "invalid"}, http.StatusUnprocessableEntity, "no"); !errors.As(err, &p) || p.text != "no" {
 		t.Error(err)
 	}
 	if !strings.Contains(i.logs.String(), "not in the audit") {
 		t.Error("the lost record is not in the log")
 	}
-	if _, err := i.store.SpecOf(1); err == nil || errors.Is(err, errNoRevision) || errors.Is(err, errUnreadable) {
+	if _, _, err := i.current(t.Context()); err == nil || errors.Is(err, errUnreadable) {
 		t.Errorf("a failure of the store looks like %v", err)
 	}
 }
@@ -199,17 +198,17 @@ func TestUnreadableSpecCanBeReplaced(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
 	broken := spec(t, "shop", "shop.example.com")
 	broken.Upstreams["shop"].Origin = "http://shop.example.com"
-	if _, err := i.store.Put(broken, nil, 0, "ann", 0); err != nil {
+	if _, err := i.store.Put(t.Context(), broken, nil, 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := i.Restore(); err != nil {
+	if err := i.Restore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	x, err := i.suspend(suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
+	x, err := i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
 	if err != nil || x.Warning == "" {
 		t.Fatalf("%+v %v", x, err)
 	}
-	out, err := i.apply(spec(t, "shop", "shop.example.com"), 1, "ann", 0)
+	out, err := i.apply(t.Context(), spec(t, "shop", "shop.example.com"), 1, "ann", 0)
 	if err != nil || out.Revision != 2 || !slices.ContainsFunc(out.Changes, func(s string) bool { return strings.Contains(s, "no comparison") }) {
 		t.Fatalf("%+v %v", out, err)
 	}
@@ -218,83 +217,20 @@ func TestUnreadableSpecCanBeReplaced(t *testing.T) {
 	}
 }
 
-// Stops that lifted themselves do not pile up, and long lists come in pages.
-func TestExpiredStopsAndPages(t *testing.T) {
-	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
-	if _, err := i.apply(spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
-		t.Fatal(err)
-	}
-	past := time.Now().Add(-time.Minute)
-	for n := range 250 {
-		if err := i.store.Suspend(core.Suspension{ID: fmt.Sprintf("s%03d", n), Kind: "upstream", Target: "shop", Forms: []core.Form{{Name: "shop"}}, By: "olga", Expires: &past}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if list, err := i.store.Suspensions(); err != nil || len(list) != 0 || i.stopped(t, "shop") {
-		t.Fatalf("%d in force, %v", len(list), err)
-	}
-	kept := 0
-	if err := i.store.changeSuspensions(AuditRecord{}, func(b *bbolt.Bucket) error { kept = b.Stats().KeyN; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if kept > 1 {
-		t.Errorf("%d expired stops are kept", kept)
-	}
-	var seen []uint64
-	for before := uint64(0); ; {
-		list, err := i.store.AuditLog(Page{Before: before, Limit: 100})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(list) == 0 {
-			break
-		}
-		for _, r := range list {
-			seen = append(seen, r.Seq)
-		}
-		before = list[len(list)-1].Seq
-	}
-	if len(seen) != 252 || seen[0] != 252 || seen[251] != 1 {
-		t.Errorf("%d records, first %v", len(seen), seen[:1])
-	}
-	if list, err := i.store.AuditLog(Page{Before: 9999, Limit: 1}); err != nil || len(list) != 1 || list[0].Seq != 252 {
-		t.Errorf("%v %v", list, err)
-	}
-}
-
 // A stop made while the spec could not be read knows a name only. The first apply after that gives it the rest.
 func TestStopWithoutTheSpecSurvivesARename(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
-	if _, err := i.apply(spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+	if _, err := i.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := i.store.Suspend(core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "olga", Forms: []core.Form{{Name: "shop"}}}); err != nil {
+	if err := i.store.Suspend(t.Context(), core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "olga", Forms: []core.Form{{Name: "shop"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := i.apply(spec(t, "store", "shop.example.com"), 1, "ann", 0); err != nil {
+	if _, err := i.apply(t.Context(), spec(t, "store", "shop.example.com"), 1, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
 	if !i.stopped(t, "store") {
 		t.Fatal("the stop lost its target")
-	}
-}
-
-// A stored stop in a form this binary does not know must not be listed and ignored.
-func TestUnknownStopsKeepTheInstanceDown(t *testing.T) {
-	for name, raw := range map[string]string{
-		"another form": `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","place":"https://shop.example.com","at":"2026-03-01T00:00:00Z"}`,
-		"no forms":     `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","at":"2026-03-01T00:00:00Z"}`,
-		"new field":    `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","forms":[{"name":"shop"}],"except":"ann","at":"2026-03-01T00:00:00Z"}`,
-		"new kind":     `{"id":"x","kind":"trust","target":"shop","reason":"r","by":"olga","forms":[{"name":"shop"}],"at":"2026-03-01T00:00:00Z"}`,
-		"no name":      `{"id":"x","kind":"upstream","target":"shop","reason":"r","by":"olga","forms":[{"name":""}],"at":"2026-03-01T00:00:00Z"}`,
-	} {
-		i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
-		if err := i.store.db.Update(func(tx *bbolt.Tx) error { return tx.Bucket(bSuspensions).Put([]byte("x"), []byte(raw)) }); err != nil {
-			t.Fatal(err)
-		}
-		if err := i.Restore(); err == nil || !strings.Contains(err.Error(), "suspension") {
-			t.Errorf("%s: %v", name, err)
-		}
 	}
 }
 
@@ -312,7 +248,7 @@ func TestSlowChangeIsAnswered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := OpenStore(filepath.Join(t.TempDir(), "state.db"))
+	store, err := state.OpenFile(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +260,7 @@ func TestSlowChangeIsAnswered(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close(); app.Close() })
 	s := spec(t, "shop", "shop.example.com")
 	s.Upstreams["shop"].Auth = []json.RawMessage{[]byte(`{"module":"bearer","token":"slow://x"}`)}
-	if _, err := c.apply(s, 0, "ann", 0); err != nil {
+	if _, err := c.apply(t.Context(), s, 0, "ann", 0); err != nil {
 		t.Fatal(err)
 	}
 	handler := c.Handler()

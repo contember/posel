@@ -235,6 +235,18 @@ func AddCommands(root *cobra.Command) {
 		return nil
 	}, nil, cobra.ExactArgs(1))
 
+	add("limits <day>", "Lists what the calls of a day took from their daily limits", func(args []string) error {
+		return show("/v1/limits/" + url.PathEscape(args[0]))(nil)
+	}, nil, cobra.ExactArgs(1))
+	var why string
+	add("release <reservation>", "Takes an amount out of its day's total; the same operation still cannot be sent again", func(args []string) error {
+		var out json.RawMessage
+		return c.do(http.MethodPost, "/v1/reservations/"+url.PathEscape(args[0])+"/release", releaseRequest{why}, &out)
+	}, func(cmd *cobra.Command) {
+		cmd.Flags().StringVar(&why, "reason", "", "why, such as what the vendor shows")
+		_ = cmd.MarkFlagRequired("reason")
+	}, cobra.ExactArgs(1))
+
 	var q ExplainRequest
 	var bodyFile string
 	add("explain", "Judges a call without sending it", func([]string) error {

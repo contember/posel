@@ -24,6 +24,8 @@ type Config struct {
 	// CallerTimeout is how long a caller may take to accept a part of the answer.
 	CallerTimeout time.Duration
 	Network       *Network
+	// Ledger keeps daily limits. Without one, a spec that has any is refused.
+	Ledger Ledger
 }
 
 // App owns the secrets, the active snapshot and the suspensions.
@@ -37,6 +39,7 @@ type App struct {
 	// exchange opens a new connection every time, so a module's own request is never repeated behind our back.
 	exchange *http.Transport
 	brake    *brake
+	ledger   Ledger
 
 	mu     sync.RWMutex
 	active *Snapshot
@@ -50,7 +53,7 @@ const (
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout}
+	a := &App{log: logger, Network: config.Network, brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}
