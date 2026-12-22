@@ -1,0 +1,187 @@
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/url"
+	"path"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+// Whatever is accepted means the same to every reader: decoding changes no structure and cleaning changes nothing.
+func FuzzParseTarget(f *testing.F) {
+	for _, s := range []string{"/", "/a/b", "/a/%2E%2E/b", "/a%2Fb", "/a//b", "/a/b/", "/a?b=c", "/%C3%A1", "/a;b/c", "/a/b?x=1&x=2"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		target, failure := ParseTarget(raw)
+		if failure != nil {
+			return
+		}
+		u, err := url.ParseRequestURI(raw)
+		if err != nil {
+			t.Fatalf("Go cannot read %q: %v", raw, err)
+		}
+		if got := "/" + strings.Join(target.Segments, "/"); got != u.Path {
+			t.Fatalf("%q: we read %q, Go reads %q", raw, got, u.Path)
+		}
+		if clean := path.Clean(u.Path); clean != u.Path && clean+"/" != u.Path {
+			t.Fatalf("%q cleans to %q", raw, clean)
+		}
+		if u.EscapedPath() != target.Path || strings.Count(target.Path, "/") != len(target.Segments) {
+			t.Fatalf("%q has more than one spelling", raw)
+		}
+	})
+}
+
+// An accepted JSON body has the leaves that Go's own decoder sees.
+func FuzzFlattenJSON(f *testing.F) {
+	for _, s := range []string{`{"a":1}`, `{"a":{"b":[1,"x",null]}}`, `{"a":1,"A":2}`, `[]`, `{"a":1}{}`, `{"a":1}}{"a":9}`, `{"a":1}]`, `{"a.b":1}`, `"\ud800"`} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		fields, err := FlattenJSON(raw)
+		if err != nil {
+			return
+		}
+		if !json.Valid(raw) {
+			t.Fatalf("accepted %q, which is not one JSON document", raw)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatalf("Go refuses %q: %v", raw, err)
+		}
+		if n := leaves(doc); n != len(fields) {
+			t.Fatalf("%q: we see %d values, Go %d", raw, len(fields), n)
+		}
+	})
+}
+
+func leaves(v any) int {
+	n := 0
+	switch v := v.(type) {
+	case map[string]any:
+		for _, c := range v {
+			n += leaves(c)
+		}
+	case []any:
+		for _, c := range v {
+			n += leaves(c)
+		}
+	}
+	return max(n, 1)
+}
+
+// However an answer is cut into pieces, the secret does not pass and the length does not change.
+func FuzzMask(f *testing.F) {
+	f.Add("before secret-value-1 after", 3)
+	f.Add("secret-value-secret-value-1", 7)
+	f.Fuzz(func(t *testing.T, text string, size int) {
+		const secret = "secret-value-1"
+		patterns := maskPatterns([]string{secret})
+		for name, in := range map[string]io.Reader{"whole": strings.NewReader(text), "bytes": iotest.OneByteReader(strings.NewReader(text)), "halves": iotest.HalfReader(strings.NewReader(text))} {
+			r := newMaskReader(io.NopCloser(in), patterns, func() {})
+			var out bytes.Buffer
+			if _, err := io.CopyBuffer(struct{ io.Writer }{&out}, struct{ io.Reader }{r}, make([]byte, 1+uint(size)%64)); err != nil {
+				t.Fatal(err)
+			}
+			if out.Len() != len(text) || strings.Contains(out.String(), secret) {
+				t.Fatalf("%s: %q became %q", name, text, out.String())
+			}
+			if !strings.Contains(text, secret[:4]) && out.String() != text {
+				t.Fatalf("%s: %q became %q", name, text, out.String())
+			}
+		}
+	})
+}
+
+func TestRules(t *testing.T) {
+	number := func(s string) *json.Number { n := json.Number(s); return &n }
+	for _, c := range []struct {
+		rule  Rule
+		field Field
+		want  bool
+	}{
+		{Rule{Max: number("10")}, Field{Value: "10", Kind: Number}, true},
+		{Rule{Max: number("10")}, Field{Value: "10.000000001", Kind: Number}, false},
+		{Rule{Max: number("10")}, Field{Value: "-1", Kind: Number}, false},
+		{Rule{Max: number("10")}, Field{Value: "1e1", Kind: Number}, false},
+		{Rule{Max: number("10")}, Field{Value: "5", Kind: String}, false},
+		{Rule{Max: number("10")}, Field{Value: "5", Kind: Text}, true},
+		{Rule{Max: number("10")}, Field{Value: "05", Kind: Text}, false},
+		{Rule{Max: number("10")}, Field{Kind: Null}, false},
+		{Rule{In: []json.RawMessage{[]byte(`"1"`)}}, Field{Value: "1", Kind: Number}, false},
+		{Rule{In: []json.RawMessage{[]byte(`false`)}}, Field{Value: "false", Kind: String}, false},
+		{Rule{Pattern: new("a|b")}, Field{Value: "ab", Kind: String}, false},
+		{Rule{Pattern: new("a")}, Field{Value: "a\n", Kind: String}, false},
+		{Rule{MaxLength: new(2)}, Field{Value: "áé", Kind: String}, true},
+	} {
+		if err := c.rule.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.rule.allows(c.field); got != c.want {
+			t.Errorf("%+v with %+v: %v", c.rule, c.field, got)
+		}
+	}
+}
+
+func TestRulesOnStructure(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"every element is complete", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":2,"tags":["y"]}]}`, ""},
+		{"one element lacks a field", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","tags":["y"]}]}`, "lines[].n"},
+		{"one element lacks an array", `{"lines":[{"sku":"a","n":1,"tags":["x"]},{"sku":"b","n":1}]}`, "lines[].tags[]"},
+		{"the narrower subtree in other letters", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"Pay":{"amount":1000}}}`, "data.Pay.amount"},
+		{"the exact rule in other letters", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"\u212aind":"b"}}`, "data.\u212aind"},
+		{"the narrower subtree decides", `{"lines":[{"sku":"a","n":1,"tags":["x"]}],"data":{"pay":{"amount":1000}}}`, "data.pay.amount"},
+	} {
+		limit := json.Number("100")
+		rules := Rules{"lines[].sku": {}, "lines[].n": {}, "lines[].tags[]": {}, "data.**": {}, "data.pay.**": {Max: &limit}, "data.kind": {Optional: true, In: []json.RawMessage{[]byte(`"a"`)}}}
+		if err := rules.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		fields, err := FlattenJSON([]byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 50 {
+			if got := rules.check(fields); got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
+			}
+		}
+	}
+}
+
+func TestOriginHasOneSpelling(t *testing.T) {
+	for origin, want := range map[string]bool{
+		"https://shop.example.com":        true,
+		"https://shop.example.com:8443":   true,
+		"https://192.0.2.1":               true,
+		"https://[2001:db8::1]:8443":      true,
+		"https://shop.example.com:443":    false,
+		"https://shop.example.com:0443":   false,
+		"https://shop.example.com:":       false,
+		"https://shop.example.com.":       false,
+		"https://Shop.example.com":        false,
+		"https://sh\u00f6p.example.com":   false,
+		"https://[2001:db8:0::1]":         false,
+		"https://[2001:DB8::1]":           false,
+		"https://[::ffff:192.0.2.1]":      false,
+		"https://192.0.513":               false,
+		"https://0xc0.0.2.0x1":            false,
+		"https://user@shop.example.com":   false,
+		"https://shop.example.com/orders": false,
+	} {
+		if _, err := ParseOrigin(origin); (err == nil) != want {
+			t.Errorf("%s: %v", origin, err)
+		}
+	}
+}

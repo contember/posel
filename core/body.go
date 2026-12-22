@@ -1,0 +1,175 @@
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Document is a request body as the rules see it.
+type Document struct {
+	// Operation is set by formats that carry the operation in the body.
+	Operation string
+	Fields    []Field
+}
+
+// has says whether the body has a field of this name, in any case.
+func (d *Document) has(name string) bool {
+	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(f.Path, name) })
+}
+
+// BodyFormat reads a whole body into fields. Its modules are of the kind `body`. It must refuse any body that
+// two parsers could read differently; what it returns is what the grant is judged on.
+type BodyFormat interface {
+	Read(contentType string, body []byte) (*Document, error)
+	// Operations lists what a grant's `operation` can name; nil when the format has none.
+	Operations() []string
+}
+
+func init() { Register("body.json", func() any { return new(JSONBody) }) }
+
+// JSONBody reads `application/json`.
+type JSONBody struct{}
+
+func (JSONBody) Operations() []string { return nil }
+
+func (JSONBody) Read(contentType string, body []byte) (*Document, error) {
+	if err := RequireType(contentType, "application/json"); err != nil {
+		return nil, err
+	}
+	fields, err := FlattenJSON(body)
+	return &Document{Fields: fields}, err
+}
+
+// RequireType accepts one of the media types, in UTF-8 only.
+func RequireType(contentType string, allowed ...string) error {
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return err
+	}
+	for name, value := range params {
+		if name != "charset" || !strings.EqualFold(value, "utf-8") {
+			return fmt.Errorf("unexpected content type parameter")
+		}
+	}
+	for _, a := range allowed {
+		if mediaType == a {
+			return nil
+		}
+	}
+	return fmt.Errorf("unexpected content type")
+}
+
+// Every leaf keeps its whole path, so a small body could take a thousand times its size in memory.
+const (
+	maxJSONDepth  = 32
+	maxJSONLeaves = 10_000
+	maxJSONKey    = 256
+	maxJSONPaths  = 4 << 20
+)
+
+// FlattenJSON lists the leaves of a JSON document. It refuses what parsers disagree on: a repeated key, keys that
+// differ only in case, broken Unicode and data after the document.
+func FlattenJSON(data []byte) ([]Field, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("not UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	f := flattener{dec: dec}
+	if err := f.value("", "", 0); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("data after the document")
+	}
+	return f.out, nil
+}
+
+type flattener struct {
+	dec   *json.Decoder
+	out   []Field
+	paths int
+}
+
+func (f *flattener) leaf(field Field) error {
+	f.paths += len(field.Path) + len(field.At)
+	if len(f.out) == maxJSONLeaves || f.paths > maxJSONPaths {
+		return errors.New("too many fields")
+	}
+	f.out = append(f.out, field)
+	return nil
+}
+
+func (f *flattener) value(path, at string, depth int) error {
+	if depth > maxJSONDepth {
+		return errors.New("nested too deeply")
+	}
+	dec := f.dec
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		empty := true
+		seen := map[string]bool{}
+		item := path + "[]"
+		for n := 0; dec.More(); n++ {
+			empty = false
+			child, childAt := item, ""
+			if v == '[' {
+				childAt = at + "[" + strconv.Itoa(n) + "]"
+			} else {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyTok.(string)
+				if !ok || key == "" || len(key) > maxJSONKey || strings.ContainsAny(key, ".[]*\uFFFD") {
+					return errors.New("unsupported field name")
+				}
+				if fold := strings.ToLower(key); seen[fold] {
+					return errors.New("repeated field")
+				} else {
+					seen[fold] = true
+				}
+				child, childAt = key, key
+				if path != "" {
+					child, childAt = path+"."+key, at+"."+key
+				}
+			}
+			if err := f.value(child, childAt, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		if empty {
+			return f.leaf(Field{Path: path, At: at, Kind: Empty})
+		}
+	case string:
+		// Go replaces an unpaired surrogate; another parser may keep it.
+		if strings.ContainsRune(v, utf8.RuneError) {
+			return errors.New("broken Unicode")
+		}
+		return f.leaf(Field{Path: path, At: at, Value: v, Kind: String})
+	case json.Number:
+		return f.leaf(Field{Path: path, At: at, Value: v.String(), Kind: Number})
+	case bool:
+		return f.leaf(Field{Path: path, At: at, Value: strconv.FormatBool(v), Kind: Bool})
+	case nil:
+		return f.leaf(Field{Path: path, At: at, Kind: Null})
+	}
+	return nil
+}
+
+var _ BodyFormat = (*JSONBody)(nil)

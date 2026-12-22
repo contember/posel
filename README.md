@@ -2,7 +2,31 @@
 
 An HTTP gateway for calls to external APIs. An application calls Posel instead of the vendor, so it never holds the vendor's keys, passwords or client certificates. Posel checks that the caller may perform the operation, adds the credentials and forwards the request.
 
-**Status:** design. There is no working code yet.
+**Status:** early. It runs and is tested against local mocks; it has not carried production traffic. One kind of credential works so far, a bearer key.
+
+- [How it works](docs/how-it-works.md): the way of a call, what the application learns, management and limits.
+- [Backlog](docs/backlog.md): what was left out and why.
+
+## Try it
+
+Posel needs the Go version named in `go.mod`; the `go` command fetches it.
+
+```bash
+go build -o bin/ ./cmd/posel
+bin/posel check --config examples/posel.yaml
+bin/posel run --config examples/posel.yaml
+```
+
+`examples/posel.yaml` is the operator's file: ports, certificates, where secrets come from and which hosts may be called at all. `examples/mail.yaml` is a spec: who may call what. The commands `plan`, `apply`, `rollback`, `pause`, `resume`, `explain` and others talk to a running instance over mutual TLS; `posel --help` lists them.
+
+## Development
+
+```bash
+go vet ./...
+go test ./... -race
+```
+
+The end-to-end tests build the binary and run it against mocks on localhost. They call no external service.
 
 ## License
 
