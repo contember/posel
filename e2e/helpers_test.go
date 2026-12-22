@@ -3,6 +3,7 @@ package e2e
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -35,15 +36,15 @@ func (w *world) remove(secret string) {
 	}
 }
 
-// unreadable makes reading fail without the secret being gone.
-func (w *world) unreadable(secret string) {
-	if err := os.Chmod(w.path("secrets/"+secret), 0); err != nil {
+// outage makes reading fail without the secret being gone or access to it withdrawn.
+func (w *world) outage(secret string) {
+	if err := errors.Join(os.Rename(w.path("secrets/"+secret), w.path("kept-"+secret)), os.Mkdir(w.path("secrets/"+secret), 0o700)); err != nil {
 		w.t.Fatal(err)
 	}
 }
 
-func (w *world) readable(secret string) {
-	if err := os.Chmod(w.path("secrets/"+secret), 0o600); err != nil {
+func (w *world) outageEnds(secret string) {
+	if err := errors.Join(os.Remove(w.path("secrets/"+secret)), os.Rename(w.path("kept-"+secret), w.path("secrets/"+secret))); err != nil {
 		w.t.Fatal(err)
 	}
 }

@@ -422,16 +422,17 @@ func TestSecretChanges(t *testing.T) {
 	}
 
 	// Unreadable, not gone: the last value holds for maxStaleness.
-	w.unreadable("shop")
-	p.get(shopHost, "/orders/1").want(t, 200, "answered", "")
 	started := time.Now()
+	w.outage("shop")
+	time.Sleep(time.Second)
+	p.get(shopHost, "/orders/1").want(t, 200, "answered", "")
 	eventually(t, "the stale key stops", func() bool { return p.get(shopHost, "/orders/1").result == "not-sent" })
-	if d := time.Since(started); d > 5*time.Second {
-		t.Fatalf("a stale key was used for %s", d)
+	if d := time.Since(started); d < 1500*time.Millisecond || d > 4*time.Second {
+		t.Fatalf("a stale key was used for %s, the limit is 2s", d)
 	}
 	p.get(shopHost, "/orders/1").want(t, 502, "not-sent", "credential-unavailable")
 
-	w.readable("shop")
+	w.outageEnds("shop")
 	eventually(t, "the key is back", func() bool { return p.get(shopHost, "/orders/1").status == 200 })
 	// Gone: somebody took it away on purpose, so it stops at once.
 	w.remove("shop")

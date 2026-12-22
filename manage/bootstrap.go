@@ -152,7 +152,7 @@ func (b *Bootstrap) compile(spec *core.Spec) (object, error) {
 	}
 	grace := b.GracePeriod
 	if grace == 0 {
-		// Without a limit an old configuration would live as long as its longest stream.
+		// Bounds how long an exit waits for open streams. A reload never cuts them: Caddy only stops accepting.
 		grace = caddy.Duration(30e9)
 	}
 	return object{
