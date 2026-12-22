@@ -218,9 +218,11 @@ See `examples/gpwebpay.yaml`.
 
 - `{module: bearer, token: "file://mail"}` sends `Authorization: Bearer`.
 - `{module: header, name: X-Api-Key, value: "file://shop#key"}` sends the secret as the whole value of a header of the vendor's own.
-- `{module: basic, username: "file://shop#name", password: "file://shop#password"}` sends `Authorization: Basic`.
+- `{module: basic, username: "file://shop#name", password: "file://shop#password"}` sends `Authorization: Basic`. The name is masked in the answer like the password, because with some vendors it is the key. So an ordinary word as the name, or a password of one letter, becomes asterisks wherever an answer has it, also inside other words, and the log says that a credential was echoed.
 
-An upstream can have several, such as a key in a header beside `basic`. Two modules that set the same header are an error. A header that a module sets is never taken from the caller. A secret that does not fit into a header, for example with a line end inside, is not sent and the call ends as `not-sent`, `credential-unavailable`.
+An upstream can have several, such as a key in a header beside `basic`. Two modules that set the same header are an error. A header that a module sets is never taken from the caller. A secret with a line end or another control character inside is not sent and the call ends as `not-sent`, `credential-unavailable`.
+
+A token and a key are one word. With a space inside, such as `Token abc`, they are not sent either: a vendor that repeats the key without the word before it would show it to the caller.
 
 ## Login with a name and a password
 
