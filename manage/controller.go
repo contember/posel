@@ -38,6 +38,9 @@ type Controller struct {
 	// version is that of the suspensions in force, broken the last revision that did not run here.
 	version int64
 	broken  int
+	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
+	// outage of the store is logged again.
+	patience, remind time.Duration
 	// fixed means that the spec comes from a file, so the API does not change it.
 	fixed bool
 }
@@ -51,7 +54,7 @@ func NewController(app *core.App, store state.Store, roles map[string][]string, 
 			}
 		}
 	}
-	return &Controller{app: app, store: store, roles: roles, log: log}, nil
+	return &Controller{app: app, store: store, roles: roles, log: log, patience: 10 * time.Second, remind: time.Minute}, nil
 }
 
 // Restore takes over the stored state. Suspensions come first and do not depend on the spec, so they hold even when
@@ -68,16 +71,20 @@ func (c *Controller) Restore(ctx context.Context) error {
 
 // sync brings into force what the store has and this instance does not.
 func (c *Controller) sync(ctx context.Context) error {
-	// The revision is read first. The stops read after it know its names, whoever stored it.
+	// The stops come first: nothing that is slow or broken about the revision may hold them up.
+	if err := c.publish(ctx); err != nil {
+		return err
+	}
 	active, spec, unreadable := c.current(ctx)
 	if unreadable != nil && !errors.Is(unreadable, errUnreadable) {
 		return unreadable
 	}
-	if err := c.publish(ctx); err != nil {
-		return err
-	}
 	if running, _ := c.app.Active(); active == running || active == c.broken {
 		return nil
+	}
+	// Again, as only the stops read after a revision know its names, whoever stored it.
+	if err := c.publish(ctx); err != nil {
+		return err
 	}
 	err := unreadable
 	if err == nil {
@@ -100,7 +107,8 @@ func (c *Controller) sync(ctx context.Context) error {
 func (c *Controller) Follow(ctx context.Context, every time.Duration) {
 	ticks := time.NewTicker(every)
 	defer ticks.Stop()
-	failing := false
+	// good is when the state was last read, told when its absence was last logged.
+	good, told := time.Now(), time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -111,23 +119,32 @@ func (c *Controller) Follow(ctx context.Context, every time.Duration) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil && !failing {
-			c.log.Error("the state cannot be read; the last known one holds", "error", err)
-		} else if err == nil && failing {
-			c.log.Info("the state can be read again")
+		switch {
+		case err == nil && !told.IsZero():
+			c.log.Info("the state can be read again", "after", time.Since(good).Round(time.Second).String())
+			fallthrough
+		case err == nil:
+			good, told = time.Now(), time.Time{}
+		case time.Since(told) >= c.remind:
+			c.log.Error("the state cannot be read; the last known one holds", "age", time.Since(good).Round(time.Second).String(), "error", err)
+			told = time.Now()
 		}
-		failing = err != nil
 	}
 }
 
-const followTimeout = 10 * time.Second
-
 func (c *Controller) follow(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, followTimeout)
-	defer cancel()
 	c.changes.Lock()
 	defer c.changes.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, c.patience)
+	defer cancel()
 	return c.sync(ctx)
+}
+
+// begin makes a change the only one. Its time runs while it waits, so many that hang end together.
+func (c *Controller) begin(ctx context.Context) (_ context.Context, end func()) {
+	ctx, cancel := context.WithTimeout(ctx, c.patience)
+	c.changes.Lock()
+	return ctx, func() { c.changes.Unlock(); cancel() }
 }
 
 // Fix applies the spec of the operator's file unless it is the active one, and closes the other ways to change it.
@@ -156,6 +173,9 @@ func (c *Controller) publish(ctx context.Context) error {
 	list, version, err := c.store.Suspensions(ctx)
 	if err != nil || version == c.version {
 		return err
+	}
+	if version < c.version {
+		return fmt.Errorf("the suspensions went back from version %d to %d; those known here hold", c.version, version)
 	}
 	c.version = version
 	if left := c.app.SetSuspensions(list, version); left > 0 {
@@ -247,8 +267,8 @@ func (c *Controller) changesTo(ctx context.Context, next *core.Spec) (revision i
 }
 
 func (c *Controller) apply(ctx context.Context, document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	ctx, end := c.begin(ctx)
+	defer end()
 	record := state.AuditRecord{Actor: by, Action: state.ActionOf(rollbackOf), Revision: expected}
 	reject := func(result string, status int, text string) error {
 		record.Result = result
@@ -280,7 +300,9 @@ func (c *Controller) apply(ctx context.Context, document *core.Spec, expected in
 			next.Close()
 			return nil, err
 		}
-		c.app.Publish(next, active)
+		if err := c.start(ctx, next, active); err != nil {
+			return nil, err
+		}
 		return &applied{Revision: active, Unchanged: true, Changes: append(changes, fmt.Sprintf("  revision %d runs now", active))}, nil
 	}
 	r, err := c.put(ctx, current, state.Change{Spec: spec, Expected: expected, By: by, RollbackOf: rollbackOf})
@@ -291,13 +313,20 @@ func (c *Controller) apply(ctx context.Context, document *core.Spec, expected in
 		}
 		return nil, err
 	}
-	// The stops know the new names before the first call can use them.
-	if err := c.publish(ctx); err != nil {
-		next.Close()
+	if err := c.start(ctx, next, r.ID); err != nil {
 		return nil, err
 	}
-	c.app.Publish(next, r.ID)
 	return &applied{Revision: r.ID, Changes: changes}, nil
+}
+
+// start runs a stored revision. The stops know its names before the first call can use them.
+func (c *Controller) start(ctx context.Context, next *core.Snapshot, revision int) error {
+	if err := c.publish(ctx); err != nil {
+		next.Close()
+		return err
+	}
+	c.app.Publish(next, revision)
+	return nil
 }
 
 // put stores the change with the stops that follow it, anew when another instance has changed the stops meanwhile.
@@ -325,6 +354,11 @@ func (c *Controller) put(ctx context.Context, current *core.Spec, change state.C
 	}
 }
 
+// maxReason keeps what a person writes small beside the record it goes into.
+const maxReason = 1000
+
+var errLongReason = &problem{http.StatusBadRequest, fmt.Sprintf("reason may have %d bytes", maxReason)}
+
 type suspendRequest struct {
 	Kind    string        `json:"kind"`
 	Target  string        `json:"target"`
@@ -341,8 +375,11 @@ func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (
 	if q.Reason == "" || !slices.Contains(core.Kinds, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	if len(q.Reason) > maxReason {
+		return nil, errLongReason
+	}
+	ctx, end := c.begin(ctx)
+	defer end()
 	x := &suspended{Suspension: core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}}
 	if q.Expires > 0 {
 		t := x.At.Add(time.Duration(q.Expires))
@@ -395,8 +432,8 @@ func (c *Controller) followRunning(x *suspended, spec *core.Spec) bool {
 }
 
 func (c *Controller) resume(ctx context.Context, id, by string) error {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	ctx, end := c.begin(ctx)
+	defer end()
 	if err := c.store.Resume(ctx, id, by); errors.Is(err, state.ErrNotFound) {
 		return &problem{http.StatusNotFound, "no such suspension"}
 	} else if err != nil {

@@ -111,6 +111,9 @@ var routes = map[string]route{
 		if q.Reason == "" || q.Attempt == "" {
 			return nil, &problem{http.StatusBadRequest, "attempt and reason are required"}
 		}
+		if len(q.Reason) > maxReason {
+			return nil, errLongReason
+		}
 		return map[string]bool{"released": true}, c.release(r.Context(), r.PathValue("id"), q.Attempt, by, q.Reason)
 	}},
 	"POST /v1/explain": {Viewer, func(c *Controller, r *http.Request, _ string) (any, error) {
@@ -303,6 +306,9 @@ func (c *Controller) Handler() http.Handler {
 			switch {
 			case errors.As(err, &p):
 				reply(w, p.status, map[string]string{"error": p.text})
+			case errors.Is(err, context.DeadlineExceeded):
+				c.log.Error("management request failed", "route", pattern, "error", err)
+				reply(w, http.StatusGatewayTimeout, map[string]string{"error": "the state did not answer in time; look whether the change was made"})
 			case err != nil:
 				c.log.Error("management request failed", "route", pattern, "error", err)
 				reply(w, http.StatusInternalServerError, map[string]string{"error": "internal"})

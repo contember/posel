@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -350,6 +351,146 @@ func TestInstancesFollowEachOther(t *testing.T) {
 	b.sees(t)
 	if running, _ := b.app.Active(); running != 4 || strings.Count(b.logs.String(), "does not run here") != 1 {
 		t.Fatalf("revision %d runs\n%s", running, b.logs)
+	}
+}
+
+// The stored revision starts by an apply of the same content. The stops that followed its names must come with it.
+func TestActivationTakesTheStops(t *testing.T) {
+	a := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	b := instanceOver(t, a.file)
+	if _, err := a.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga"); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	for n, next := range []*core.Spec{spec(t, "store", "shop.example.com"), spec(t, "store", "api.example.com")} {
+		if _, err := a.apply(t.Context(), next, n+1, "ann", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.apply(t.Context(), spec(t, "store", "api.example.com"), 3, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := b.app.Active(); running != 3 || !b.stopped(t, "store") {
+		t.Errorf("revision %d runs, stopped %v", running, b.stopped(t, "store"))
+	}
+}
+
+// ailing is a store with a part that fails or never answers.
+type ailing struct {
+	state.Store
+	active, stops error
+	put           chan struct{}
+	before        func()
+}
+
+func (s *ailing) Active(ctx context.Context) (*state.Revision, error) {
+	if s.before != nil {
+		s.before()
+	}
+	if s.active != nil {
+		return nil, s.active
+	}
+	return s.Store.Active(ctx)
+}
+
+func (s *ailing) Suspensions(ctx context.Context) ([]core.Suspension, int64, error) {
+	if s.stops != nil {
+		return nil, 0, s.stops
+	}
+	return s.Store.Suspensions(ctx)
+}
+
+func (s *ailing) Put(ctx context.Context, _ state.Change) (*state.Revision, error) {
+	close(s.put)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Another instance renames and moves a stopped upstream after its stops were read and before the revision is.
+func TestRevisionBetweenTwoLooks(t *testing.T) {
+	a := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	b := instanceOver(t, a.file)
+	if _, err := a.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	b.store = &ailing{Store: b.store, before: func() {
+		once.Do(func() {
+			for n, next := range []*core.Spec{spec(t, "store", "shop.example.com"), spec(t, "store", "api.example.com")} {
+				if _, err := a.apply(t.Context(), next, n+1, "ann", 0); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}}
+	b.sees(t)
+	if running, _ := b.app.Active(); running != 3 || !b.stopped(t, "store") {
+		t.Errorf("revision %d runs, stopped %v", running, b.stopped(t, "store"))
+	}
+}
+
+// Whatever else is broken or hangs, a stop of another instance arrives.
+func TestStopsArriveInTrouble(t *testing.T) {
+	a := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	b := instanceOver(t, a.file)
+	if _, err := a.apply(t.Context(), spec(t, "shop", "shop.example.com"), 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	store := &ailing{Store: b.store, active: errors.New("no answer"), put: make(chan struct{})}
+	b.store, b.patience = store, 200*time.Millisecond
+	x, err := a.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.follow(t.Context()); err == nil || !b.stopped(t, "shop") {
+		t.Errorf("the revision cannot be read: %v, stopped %v", err, b.stopped(t, "shop"))
+	}
+	if err := a.resume(t.Context(), x.ID, "olga"); err != nil {
+		t.Fatal(err)
+	}
+	store.active = nil
+	b.sees(t)
+
+	// The caller of this one would wait for ever.
+	hangs, began := make(chan error), time.Now()
+	go func() {
+		_, err := b.apply(context.WithoutCancel(t.Context()), spec(t, "store", "shop.example.com"), 1, "ann", 0)
+		hangs <- err
+	}()
+	<-store.put
+	if _, err := a.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga"); err != nil {
+		t.Fatal(err)
+	}
+	b.sees(t)
+	if !b.stopped(t, "shop") {
+		t.Error("a change that hangs holds up the stop")
+	}
+	if err := <-hangs; !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > 20*time.Second {
+		t.Errorf("the change ended after %s: %v", time.Since(began), err)
+	}
+	// A state that went back would lift the stop.
+	b.version++
+	if err := b.follow(t.Context()); err == nil || !b.stopped(t, "shop") {
+		t.Errorf("an older list of stops: %v", err)
+	}
+}
+
+// An instance that is cut off says so for as long as it lasts.
+func TestOutageIsRepeated(t *testing.T) {
+	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	i.store, i.remind = &ailing{Store: i.store, stops: errors.New("no answer")}, 50*time.Millisecond
+	ctx, stop := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer stop()
+	i.Follow(ctx, time.Millisecond)
+	if n := strings.Count(i.logs.String(), "the state cannot be read"); n < 2 || n > 9 || !strings.Contains(i.logs.String(), "age=") {
+		t.Errorf("%d lines\n%s", n, i.logs)
 	}
 }
 
