@@ -75,13 +75,23 @@ state: {dynamodb: {table: posel, region: eu-central-1}, refresh: 5s}
 ```
 
 - A suspension holds at once at the instance that took it. The others cut their calls when they next look. A call with a daily limit is the exception: the reservation is refused anywhere as soon as the suspension is stored.
-- In the same way, another instance may judge a call by the revision before for up to one `refresh`.
+- In the same way, another instance judges calls by the revision before until it has looked. `refresh` is the pause between two looks. A look takes the time of a few reads, and it waits for a change that this instance is just making, for 10 seconds at most.
+- An instance reads the suspensions first, so they arrive also when the revision cannot be read.
 - An instance that cannot run a new revision, such as an older binary during an upgrade, goes on with the last one it could and logs an error. One that starts then takes no traffic.
-- Without the table an instance goes on under the last rules and suspensions it knows, however old, and logs an error. Calls with a daily limit are not sent. If one instance alone loses the table, it does not learn of a suspension, so watch for that error.
-- The clocks of the instances must agree. They decide the day of a limit and the end of a suspension.
-- Each instance writes every 5 seconds that it lives. How a call without an `outcome` ended may be known to the instance that sent it, so nobody can release its amount before that instance has been silent for 30 seconds. A silent one may only be cut off from the table: look at it before you release anything.
+- Without the table an instance goes on under the last rules and suspensions it knows, however old, and logs an error every minute with their age. Calls with a daily limit are not sent. If one instance alone loses the table, it does not learn of a suspension, so watch for that error.
+- Without the table nobody can suspend anything either, not even at the instance they talk to. To stop a vendor then, end the instances or withdraw its secret.
+- The clocks of the instances must agree within a few seconds. They decide the day of a limit and the end of a suspension. If they are 30 seconds apart, a living instance looks silent, and the next point no longer protects its calls. Posel does not notice that.
+- Each instance writes every 5 seconds that it lives. How a call without an `outcome` ended may be known to the instance that sent it, so nobody can release its amount before that instance has been silent for 30 seconds. A silent one may only be cut off from the table: look at it before you release anything. The instance that made the reservation can release it at once when it no longer runs the call, so when a release is refused as still running, ask the other living instances too.
 
-The table has a string partition key `pk` and a string sort key `sk`. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below.
+The table has a string partition key `pk` and a string sort key `sk`. A call that gave up before its reservation reached the table leaves a small record with `expires`, a time in Unix seconds a day ahead, for the table's time to live. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below. An instance that runs during a restore keeps the suspensions it knows when the table has older ones, and logs that.
+
+What the table bounds:
+
+- A record has at most 400 KB. A spec is one record, and so are all suspensions together with the names their targets have had. A change over that fails and nothing of it is stored.
+- Each reservation looks at the record of the suspensions, and so does each suspension. Two at the same moment can get in each other's way, whatever their grants; one of them is then made again, for 5 seconds at most. How many a second that allows is not measured. Expect a few and not hundreds.
+- `posel limits` reads the operations of a day one after another. At 5 ms for each, 6,000 operations take the 30 seconds that the command waits.
+- It reads the totals first. An operation that ends meanwhile can be in one and not in the other; ask again.
+- At its end an instance has 5 seconds to write down how calls ended. At 25 ms for each, that is about 200 of the 500 that may wait after an outage. The log names the rest as lost.
 
 ## Daily limits
 
@@ -95,7 +105,7 @@ daily: {amount: amount, max: 5000000, once: [messageId], by: [merchantNumber], t
 
 `X-Posel-Operation` can stand in `once` only. All callers of the vendor share its names: if two applications call their refunds of one order `refund-0001`, the second is taken for a repeated one. So put something of the application's own into the name. A call that sends the header to a grant that does not use it is refused as `operation-unused`, as nothing would hold back a second one.
 
-The values of `once` and `by` and the parameters in the path are kept in the state, and `posel limits` shows them to every viewer.
+The values of `once` and `by` and the parameters in the path are kept in the state, and `posel limits` shows them to every viewer. Together with their names they may have 16 KiB; a call over that is refused as `operation-too-large`.
 
 Store the identity of an operation before its first attempt and use the same one for every retry. A retry under a new one is a new operation: it goes out at once, and Posel cannot tell that the money was meant once.
 
@@ -132,7 +142,7 @@ A suspension is ended with `posel resume <id>`; `posel suspensions` lists them. 
 
 When the state cannot be read or written, calls with a daily limit are not sent and end as `maybe-sent`, `state-unavailable`: nobody can say whether there was an earlier attempt. Repeat them later under the same identity. Other calls go on under the suspensions Posel already knows. `explain` does not look at the day's total. Reservations are never deleted.
 
-The state holds the totals and the operations that were sent. With a file, Posel does not start when a total is damaged or is not the sum of its reservations. It cannot tell that a state is an old copy or a new one: with those, today's total and the sent operations since the copy are forgotten. Stop the grants with a limit before you restore one, and check the day at the vendor. A start with an empty state logs a warning.
+The state holds the totals and the operations that were sent. A damaged record of one ends its call like a state that cannot be read, never as a free operation or a limit that is used up. With a file, Posel does not start when a total is damaged or is not the sum of its reservations. It cannot tell that a state is an old copy or a new one: with those, today's total and the sent operations since the copy are forgotten. Stop the grants with a limit before you restore one, and check the day at the vendor. A start with an empty state logs a warning.
 
 ## GP webpay
 
