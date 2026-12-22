@@ -2,6 +2,8 @@ package manage
 
 import (
 	"context"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/contember/posel/core"
@@ -73,6 +75,13 @@ type dailyStatus struct {
 	Totals []total `json:"totals"`
 	// Unknown is how many of the day's calls may or may not have been carried out. Somebody has to look at the vendor.
 	Unknown int `json:"unknown"`
+	// Previous is about the day before, whose calls still wait for that look after midnight.
+	Previous previousDay `json:"previous"`
+}
+
+type previousDay struct {
+	Day     string `json:"day"`
+	Unknown int    `json:"unknown"`
 }
 
 type total struct {
@@ -105,7 +114,6 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 	if spec == nil {
 		return out, nil
 	}
-	days := map[string]*state.Limits{}
 	for _, name := range core.SortedKeys(spec.Upstreams) {
 		i := integration{
 			Upstream: name, Origin: spec.Upstreams[name].Origin, State: open, Suspensions: []stop{}, Credentials: credentials[name],
@@ -141,13 +149,9 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 				passing++
 			}
 			if g.Daily != nil {
-				day := g.Daily.Day(now)
-				if days[day] == nil {
-					if days[day], err = c.store.Limits(ctx, day); err != nil {
-						return nil, err
-					}
+				if s.Daily, err = c.daily(ctx, spec, grant, now); err != nil {
+					return nil, err
 				}
-				s.Daily = dailyOf(spec, grant, day, days[day], now)
 			}
 			i.Grants = append(i.Grants, s)
 		}
@@ -162,16 +166,78 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 	return out, nil
 }
 
-// callsOf joins what the living instances have counted, from the earliest beginning.
+// callsOf joins what the living instances have counted. All of them have counted since the time it gives; some of the calls
+// may be older.
 func callsOf(origin string, reports []state.Report) calls {
 	out := calls{Since: reports[0].Since}
 	for _, r := range reports {
-		if r.Since.Before(out.Since) {
+		if r.Since.After(out.Since) {
 			out.Since = r.Since
 		}
 		out.Traffic = out.Traffic.Add(r.Calls[origin])
 	}
 	return out
+}
+
+func (c *Controller) daily(ctx context.Context, spec *core.Spec, grant string, now time.Time) (*dailyStatus, error) {
+	day := spec.Grants[grant].Daily.Day(now)
+	date, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return nil, err
+	}
+	before := date.AddDate(0, 0, -1).Format(time.DateOnly)
+	today, err := c.days.read(ctx, c.store, day)
+	if err != nil {
+		return nil, err
+	}
+	yesterday, err := c.days.read(ctx, c.store, before)
+	if err != nil {
+		return nil, err
+	}
+	out := dailyOf(spec, grant, day, today, now)
+	out.Previous = previousDay{before, dailyOf(spec, grant, before, yesterday, now).Unknown}
+	return out, nil
+}
+
+const (
+	// shared is how long one reading of a day serves all who ask.
+	shared = 5 * time.Second
+	// longestReading bounds one. It goes on when the one who asked first leaves, so the others need not start anew.
+	longestReading = 30 * time.Second
+)
+
+// days joins the requests that need the same day. A reading takes as many reads as the day has operations, from the
+// table that the calls need too.
+type days struct {
+	mu    sync.Mutex
+	known map[string]reading
+}
+
+type reading struct {
+	at     time.Time
+	limits *state.Limits
+	err    error
+}
+
+func (d *days) read(ctx context.Context, store state.Store, day string) (*state.Limits, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	maps.DeleteFunc(d.known, func(_ string, r reading) bool { return time.Since(r.at) >= shared })
+	r, ok := d.known[day]
+	if !ok {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), longestReading)
+		defer cancel()
+		r.limits, r.err = store.Limits(ctx, day)
+		r.at = time.Now()
+		if d.known == nil {
+			d.known = map[string]reading{}
+		}
+		d.known[day] = r
+	}
+	return r.limits, r.err
 }
 
 // dailyOf finds the totals that the grant's limit bounds. There is one for each values of `by` that the day has seen.

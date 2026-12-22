@@ -43,6 +43,8 @@ type Controller struct {
 	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
 	// outage of the store is logged again.
 	patience, remind time.Duration
+	// days are the last readings of single days, for requests that come close together.
+	days days
 	// fixed means that the spec comes from a file, so the API does not change it.
 	fixed bool
 }
@@ -63,6 +65,10 @@ func NewController(app *core.App, store state.Store, roles map[string][]string, 
 // token's subject to its roles.
 func (c *Controller) Admit(source core.IdentitySource, callers map[string][]string) error {
 	for who, list := range callers {
+		// A token that proves nothing has an empty subject.
+		if who == "" {
+			return errors.New("a caller has an empty subject")
+		}
 		// The API records who made a change. An application acts for a person whom a token does not name.
 		if len(list) != 1 || list[0] != Viewer {
 			return fmt.Errorf("%s: an application can only be a viewer", who)

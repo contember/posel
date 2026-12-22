@@ -17,10 +17,12 @@ func TestTally(t *testing.T) {
 	y.count(shop, NotSent, "connection", 502, "d", at(30))
 	y.count(shop, Refused, "no-grant", 403, "e", at(29))
 	y.count("", Refused, "unknown-host", 421, "f", at(30))
+	// A stranger is counted and does not become the last failure.
+	y.count(shop, Refused, "identity-invalid", 401, "stranger", at(31))
 
 	since, all := y.read(at(31))
 	got := all[shop]
-	if len(all) != 1 || got.Answered != 2 || got.VendorErrors != 1 || got.MaybeSent != 1 || got.NotSent != 1 || got.Refused != 1 {
+	if len(all) != 1 || got.Answered != 2 || got.VendorErrors != 1 || got.MaybeSent != 1 || got.NotSent != 1 || got.Refused != 2 || got.LastFailure.Call != "e" {
 		t.Errorf("%+v", all)
 	}
 	if !since.Equal(start) {
@@ -32,17 +34,22 @@ func TestTally(t *testing.T) {
 
 	// 10:02 is more than an hour before 11:05, 10:31 is not.
 	since, all = y.read(at(63))
-	if got = all[shop]; got.Answered != 0 || got.VendorErrors != 0 || got.MaybeSent != 0 || got.NotSent != 1 || got.Refused != 1 {
+	if got = all[shop]; got.Answered != 0 || got.VendorErrors != 0 || got.MaybeSent != 0 || got.NotSent != 1 || got.Refused != 2 {
 		t.Errorf("after an hour: %+v", got)
 	}
 	if want := time.Date(2026, 3, 1, 10, 10, 0, 0, time.UTC); !since.Equal(want) {
 		t.Errorf("counted since %s, want %s", since, want)
 	}
 
+	y.count(shop, Refused, "identity-unavailable", 503, "keys", at(64))
+	if _, all = y.read(at(64)); all[shop].LastFailure.Call != "keys" {
+		t.Errorf("the issuer's keys are away: %+v", all[shop].LastFailure)
+	}
+
 	// The same place in the ring, a day later.
 	y.count(shop, Answered, "", 200, "g", at(24*60))
 	_, all = y.read(at(24 * 60))
-	if got = all[shop]; got.Answered != 1 || got.NotSent != 0 || got.LastFailure == nil || got.LastFailure.Call != "e" {
+	if got = all[shop]; got.Answered != 1 || got.NotSent != 0 || got.LastFailure == nil || got.LastFailure.Call != "keys" {
 		t.Errorf("a day later: %+v", got)
 	}
 }

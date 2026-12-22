@@ -31,7 +31,11 @@ type seenIntegration struct {
 				By    map[string]string
 				Taken int64
 			}
-			Unknown int
+			Unknown  int
+			Previous struct {
+				Day     string
+				Unknown int
+			}
 		}
 	}
 }
@@ -79,7 +83,12 @@ func TestIntegrations(t *testing.T) {
 	broken := p.soap(refundXML(message(2), "50"))
 	how.Store("ok")
 	p.soap(refundXML(message(3), "9999")).refused(t, "daily-limit")
-	i := p.integrations().of(t, "cards")
+	var i seenIntegration
+	// One reading of the day serves for 5 seconds.
+	eventually(t, "the day is read again", func() bool {
+		i = p.integrations().of(t, "cards")
+		return i.Grants[1].Daily.Unknown == 1
+	})
 	if c := i.Calls; c.Answered != 1 || c.MaybeSent != 1 || c.Refused != 1 || c.NotSent != 0 || c.LastAnswered == nil || time.Since(c.Since) > time.Minute || broken.result != "maybe-sent" {
 		t.Errorf("%+v after %s", c, broken)
 	}
@@ -87,7 +96,7 @@ func TestIntegrations(t *testing.T) {
 		t.Errorf("last failure %+v", f)
 	}
 	refund := i.Grants[1]
-	if d := refund.Daily; refund.Name != "refund" || d.Max != 1000 || d.Unknown != 1 || len(d.Totals) != 1 || d.Totals[0].Taken != 350 || d.Totals[0].By["merchantNumber"] != "MERCHANT-A" {
+	if d := refund.Daily; refund.Name != "refund" || d.Max != 1000 || d.Previous.Unknown != 0 || d.Previous.Day >= d.Day || len(d.Totals) != 1 || d.Totals[0].Taken != 350 || d.Totals[0].By["merchantNumber"] != "MERCHANT-A" {
 		t.Errorf("%s: %+v", refund.Name, d)
 	}
 
@@ -169,6 +178,7 @@ func TestManagementByToken(t *testing.T) {
 
 	for want, bad := range map[string]string{
 		"only be a viewer":  strings.Replace(page, "[viewer]", "[viewer, operator]", 1),
+		"empty subject":     strings.Replace(page, "'"+rolePage+"'", "''", 1),
 		"belong together":   strings.SplitAfter(page, "\n")[0],
 		"identity.tokenn":   strings.Replace(page, "module: token", "module: tokenn", 1),
 		"audience and keys": strings.Replace(page, "audience: "+manageAudience+", ", "", 1),

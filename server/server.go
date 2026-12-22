@@ -26,13 +26,15 @@ const (
 	defaultFollow = 5 * time.Second
 )
 
-func newApp(b *Bootstrap, ledger core.Ledger, logs io.Writer) (*core.App, *slog.Logger, error) {
-	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: b.LogLevel}))
-	app, err := core.New(core.Config{
+func newLogger(b *Bootstrap, logs io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: b.LogLevel}))
+}
+
+func newApp(b *Bootstrap, ledger core.Ledger, logger *slog.Logger) (*core.App, error) {
+	return core.New(core.Config{
 		Providers: b.Providers, Refresh: time.Duration(b.Secrets.Refresh), MaxStale: time.Duration(b.Secrets.MaxStaleness), Network: b.Network,
 		CallerTimeout: time.Duration(b.CallerTimeout), Ledger: ledger,
 	}, logger)
-	return app, logger, err
 }
 
 func readSpec(path string) (*core.Spec, error) {
@@ -47,9 +49,9 @@ func readSpec(path string) (*core.Spec, error) {
 	return spec, nil
 }
 
-func openState(ctx context.Context, s State) (state.Store, error) {
+func openState(ctx context.Context, s State, log *slog.Logger) (state.Store, error) {
 	if s.DynamoDB != nil {
-		return state.OpenDynamo(ctx, *s.DynamoDB)
+		return state.OpenDynamo(ctx, *s.DynamoDB, log)
 	}
 	return state.OpenFile(s.File)
 }
@@ -71,7 +73,8 @@ func newController(app *core.App, store state.Store, m *Management, log *slog.Lo
 
 // Check says whether an instance would start with these settings. It reads no secret and opens no port.
 func Check(b *Bootstrap, logs io.Writer) error {
-	app, logger, err := newApp(b, nil, logs)
+	logger := newLogger(b, logs)
+	app, err := newApp(b, nil, logger)
 	if err != nil {
 		return err
 	}
@@ -105,17 +108,18 @@ func Check(b *Bootstrap, logs io.Writer) error {
 
 // Run serves until the context ends, then lets the running calls finish.
 func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
+	logger := newLogger(b, logs)
 	var store state.Store
 	var ledger core.Ledger
 	if b.Management != nil {
 		var failed error
-		if store, failed = openState(ctx, b.Management.State); failed != nil {
+		if store, failed = openState(ctx, b.Management.State, logger); failed != nil {
 			return failed
 		}
 		defer func() { err = errors.Join(err, store.Close()) }()
 		ledger = store
 	}
-	app, logger, err := newApp(b, ledger, logs)
+	app, err := newApp(b, ledger, logger)
 	if err != nil {
 		return err
 	}

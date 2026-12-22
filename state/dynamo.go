@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -38,6 +39,7 @@ type Dynamo struct {
 	// instance names this opening. Its record says when it last wrote.
 	instance string
 	report   atomic.Pointer[func() Report]
+	log      *slog.Logger
 	stop     context.CancelFunc
 	stopped  chan struct{}
 }
@@ -51,12 +53,12 @@ const (
 )
 
 // OpenDynamo reads and writes once, so a missing table or a missing right shows at the start.
-func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
+func OpenDynamo(ctx context.Context, c DynamoDB, log *slog.Logger) (*Dynamo, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.Region))
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	s := &Dynamo{instance: cryptorand.Text(), stopped: make(chan struct{}), table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+	s := &Dynamo{instance: cryptorand.Text(), log: log, stopped: make(chan struct{}), table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
 		}
@@ -71,29 +73,56 @@ func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
 	s.stop = stop
 	go func() {
 		defer close(s.stopped)
-		for {
-			select {
-			case <-living.Done():
-				return
-			case <-time.After(beat):
-			}
-			// A failure is not worth a line of its own: whoever reads the state logs that too.
-			limited, cancel := context.WithTimeout(living, beat)
-			_ = s.live(limited)
-			cancel()
-		}
+		s.beats(living, beat)
 	}()
 	return s, nil
 }
 
-func (s *Dynamo) live(ctx context.Context) error {
-	i := key(pkInstance, s.instance)
-	if report := s.report.Load(); report != nil {
-		var err error
-		if i, err = record(pkInstance, s.instance, (*report)()); err != nil {
-			return err
+func (s *Dynamo) beats(ctx context.Context, every time.Duration) {
+	// The report is a record of its own: one that is too large must not make a living instance look gone.
+	signs := []struct {
+		write   func(context.Context) error
+		failure string
+		failing bool
+	}{
+		{write: s.live, failure: "this instance cannot write that it lives; after 30 seconds the others take it for gone"},
+		{write: s.tell, failure: "this instance cannot tell the others about its calls"},
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+		for i := range signs {
+			sign := &signs[i]
+			limited, cancel := context.WithTimeout(ctx, beat)
+			err := sign.write(limited)
+			cancel()
+			if err != nil && !sign.failing && ctx.Err() == nil {
+				s.log.Error(sign.failure, "error", err)
+			}
+			sign.failing = err != nil
 		}
 	}
+}
+
+func (s *Dynamo) live(ctx context.Context) error { return s.sign(ctx, key(pkInstance, s.instance)) }
+
+func (s *Dynamo) tell(ctx context.Context) error {
+	report := s.report.Load()
+	if report == nil {
+		return nil
+	}
+	i, err := record(pkReport, s.instance, (*report)())
+	if err != nil {
+		return err
+	}
+	return s.sign(ctx, i)
+}
+
+// sign writes the record with the time, and with the end of its use to the others.
+func (s *Dynamo) sign(ctx context.Context, i item) error {
 	i["seen"], i["expires"] = whole(time.Now().Unix()), whole(time.Now().Add(forgotten).Unix())
 	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
 	return err
@@ -124,18 +153,21 @@ func (s *Dynamo) Share(report func() Report) { s.report.Store(&report) }
 
 func (s *Dynamo) Others(ctx context.Context) ([]Report, error) {
 	var out []Report
-	in := &dynamodb.QueryInput{KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pkInstance)}}
+	in := &dynamodb.QueryInput{KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pkReport)}}
 	err := s.query(ctx, in, 0, func(i item) error {
+		instance := textOf(i, "sk")
 		seen, err := wholeOf(i, "seen")
-		// One that has just started has nothing to tell yet.
-		if err != nil || !recent(seen) || textOf(i, "sk") == s.instance || textOf(i, "record") == "" {
-			return err
+		if err == nil && (instance == s.instance || !recent(seen)) {
+			return nil
 		}
-		r, err := read[Report](i)
-		if err == nil {
-			out = append(out, *r)
+		r, unreadable := read[Report](i)
+		if err = errors.Join(err, unreadable); err != nil {
+			// Maybe a newer version wrote it. What the others tell is still worth showing.
+			s.log.Error("the report of another instance cannot be read", "instance", instance, "error", err)
+			return nil
 		}
-		return err
+		out = append(out, *r)
+		return nil
 	})
 	return out, err
 }
@@ -152,6 +184,7 @@ const (
 	pkAudit       = "audit"
 	pkReservation = "reservation"
 	pkInstance    = "instance"
+	pkReport      = "report"
 	pkCancelled   = "cancelled"
 	pkDay         = "day/"
 	skTotal       = "total/"

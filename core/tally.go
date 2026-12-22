@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,7 +20,7 @@ type Traffic struct {
 	LastFailure  *LastFailure `json:"lastFailure"`
 }
 
-// LastFailure is the last call whose caller did not get a whole answer.
+// LastFailure is the last call of a known caller that did not get a whole answer.
 type LastFailure struct {
 	At     time.Time `json:"at"`
 	Result Result    `json:"result"`
@@ -97,9 +98,12 @@ func (t *tally) count(origin string, result Result, reason string, status int, c
 	case MaybeSent:
 		step.MaybeSent++
 	}
-	if reason == "" {
+	switch {
+	case reason == "":
 		o.last.LastAnswered = &now
-	} else {
+	case strings.HasPrefix(reason, "identity-") && reason != "identity-unavailable":
+		// Whoever reaches the port can cause one, and would hide the last failure of a known caller.
+	default:
 		o.last.LastFailure = &LastFailure{At: now, Result: result, Reason: reason, Call: call}
 	}
 }

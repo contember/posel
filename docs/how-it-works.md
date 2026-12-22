@@ -96,17 +96,17 @@ Revisions, suspensions, the audit and the totals of daily limits are in one plac
     },
     "grants": [{
       "name": "refund", "principal": "web", "method": "POST", "path": "/orders/{id}/refunds", "suspended": true,
-      "daily": {"day": "2026-03-01", "max": 5000000, "totals": [{"by": {"merchantNumber": "7"}, "taken": 125000}], "unknown": 1}
+      "daily": {"day": "2026-03-01", "max": 5000000, "totals": [{"by": {"merchantNumber": "7"}, "taken": 125000}], "unknown": 1, "previous": {"day": "2026-02-28", "unknown": 0}}
     }]
   }]
 }
 ```
 
-- `state` is `suspended` when no grant lets a call through, `partly-suspended` when only some do, otherwise `open`. A suspended principal counts at every upstream it has a grant for. `suspensions` lists each stop that has a part in it.
-- `credentials` is `ok`, `stale` when the last value still holds and cannot be read again, or `missing`: then no call is sent. It is what the asked instance has. `credentialExpires` is always null so far.
-- `calls` covers about the last hour, from `since`. The counts are of the instances that live now: a restart starts them anew, and with `state` in a file there is one. `vendorErrors` are those of the answered that came with the status 400 or higher; a lookup that finds nothing is there too. `lastAnswered` and `lastFailure` may be older than the hour, up to the last restart. `call` finds the failure in the log. A call for an unknown host belongs to no upstream and is only in the log.
-- `daily` is null for a grant without a limit. `totals` has one line for each `by` that took something on that day. Grants with the same limit for several callers show the same total. `unknown` counts the calls that somebody must look up at the vendor.
-- `instances` are those that have written within the last 30 seconds, the asked one first.
+- `state` is `suspended` when no grant lets a call through, `partly-suspended` when only some do, otherwise `open`, also when no grant uses the upstream. A suspended principal counts at every upstream it has a grant for. `suspensions` lists each stop that has a part in it.
+- `credentials` says whether the secrets can be read, not whether the vendor takes them. It is `ok`, `stale` when the last value still holds and cannot be read again, or `missing`: then no call is sent. It is what the asked instance has. A secret that can be read and not used, such as a key with a line end inside or a wrong password, is `ok` here; `notSent`, `vendorErrors` and `lastFailure` show it. `credentialExpires` is always null so far.
+- `calls` covers about the last hour. The counts are of the instances that live now, and all of these have counted from `since` on: a restart starts one anew, and with `state` in a file there is one. `vendorErrors` are those of the answered that came with the status 400 or higher; a lookup that finds nothing is there too. `lastAnswered` and `lastFailure` may be older than the hour, up to the last restart. `call` finds the failure in the log. A call without a valid proof of who sends it counts as `refused` and is not shown as `lastFailure`, as anybody who reaches the port can make one. A call for an unknown host belongs to no upstream and is only in the log.
+- `daily` is null for a grant without a limit. `totals` has one line for each `by` that took something on that day. Grants with the same limit for several callers show the same total. `unknown` counts the calls of `day` that somebody must look up at the vendor, and `previous` those of the day before. For older days ask `posel limits`. The numbers may be 5 seconds old, as all who ask share one reading of the day.
+- `instances` are those that have told about their calls within the last 30 seconds, the asked one first. The calls of one that cannot do so are missing, and its log says why.
 
 An application can show this to its own users. It signs in with the token of its platform, as it does for calls:
 
@@ -120,7 +120,7 @@ management:
 - An application can only be a `viewer`. The API records who made a change, and a token names a program and not a person.
 - A viewer reads the spec, the suspensions and the values that `by` and `once` keep as well. Everything that runs under the role can ask for the token, so give the role to nothing that must not read them.
 - With `identity` set, a connection without a certificate gets as far as the check of its token. Without it the TLS handshake refuses it.
-- Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look.
+- Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look. A reading of a day takes as many reads from the table as the day has operations, at most one reading at a time and one in 5 seconds for each instance and day.
 
 ## Several instances
 
@@ -139,7 +139,7 @@ state: {dynamodb: {table: posel, region: eu-central-1}, refresh: 5s}
 - The clocks of the instances must agree within a few seconds. They decide the day of a limit and the end of a suspension. If they are 30 seconds apart, a living instance looks silent, and the next point no longer protects its calls. Posel does not notice that.
 - Each instance writes every 5 seconds that it lives. How a call without an `outcome` ended may be known to the instance that sent it, so nobody can release its amount before that instance has been silent for 30 seconds. A silent one may only be cut off from the table: look at it before you release anything. The instance that made the reservation can release it at once when it no longer runs the call, so when a release is refused as still running, ask the other living instances too.
 
-The table has a string partition key `pk` and a string sort key `sk`. A call with a daily limit that came to nothing leaves a small record with `expires`, a time in Unix seconds a day ahead, for the table's time to live. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below. End all instances before a restore and start them after it: a running one takes over the older suspensions at its next look, but it knows a revision by its number and may not notice that its content is another one. Suspensions made since the copy are gone, and so is the audit of them. Write down what `posel suspensions` lists before the restore, and make the missing ones again.
+The table has a string partition key `pk` and a string sort key `sk`. A call with a daily limit that came to nothing leaves a small record with `expires`, a time in Unix seconds a day ahead, for the table's time to live. So do the two records that each start of an instance leaves: its sign of life, and what it tells the others about its calls, about 300 bytes for each upstream every 5 seconds. Without that setting they stay for good, and each request for the state of all integrations reads them. Posel needs the actions `GetItem`, `Query`, `PutItem`, `UpdateItem` and `ConditionCheckItem` on it. Turn on point-in-time recovery and deletion protection; what a restore forgets is the same as with an old copy of the file, below. End all instances before a restore and start them after it: a running one takes over the older suspensions at its next look, but it knows a revision by its number and may not notice that its content is another one. Suspensions made since the copy are gone, and so is the audit of them. Write down what `posel suspensions` lists before the restore, and make the missing ones again.
 
 What the table bounds:
 

@@ -327,7 +327,7 @@ func (c *Controller) caller(r *http.Request) (by string, roles []string, err err
 			return "", nil, &problem{http.StatusServiceUnavailable, err.Error()}
 		}
 		// Not in the audit: a program with a wrong setting would fill it.
-		if roles = c.callers[by]; err == nil && len(roles) > 0 {
+		if roles = c.callers[by]; err == nil && by != "" && len(roles) > 0 {
 			return by, roles, nil
 		}
 	}
