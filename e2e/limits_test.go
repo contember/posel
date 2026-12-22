@@ -355,6 +355,25 @@ func TestStopDuringUpload(t *testing.T) {
 	v.expect(t, 0)
 }
 
+// A suspended caller is refused before it sends its body, unless the body may name an operation that went out before.
+func TestSuspendedBeforeTheBody(t *testing.T) {
+	w := newWorld(t)
+	v := w.vendor(apiHost, ok)
+	p := w.controller(options{})
+	p.apply(w.apiSpec(""), 0)
+	p.ok("operator", "pause", "--principal", "web", "--reason", "incident")
+	c := p.raw("POST /v1/items HTTP/1.1", "Content-Type: application/json", "Content-Length: 7", "Expect: 100-continue")
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != 403 || res.Header.Get(headerWhy) != "suspended" {
+		t.Errorf("%s %v", res.Status, res.Header)
+	}
+	v.expect(t, 0)
+}
+
 // A call that a stop has cut does not begin afterwards: once the stop is confirmed, the vendor gets nothing more.
 func TestNothingBeginsAfterAStop(t *testing.T) {
 	w := newWorld(t)

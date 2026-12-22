@@ -33,11 +33,14 @@ jobs:
       - run: go build ./...
       - name: Tests with the race detector
         run: go test ./... -race -count=1 -timeout 10m
+      - name: State on 32 bits, where a sum of money must not wrap
+        run: go test ./state ./core -count=1 -timeout 5m
+        env:
+          GOARCH: "386"
   vulnerabilities:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      # renovate: datasource=go depName=golang.org/x/vuln
       GOVULNCHECK_VERSION: v1.11.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -69,6 +69,11 @@ func (s *Snapshot) load() error {
 		}
 		s.trusts[name] = source
 	}
+	for _, name := range SortedKeys(s.Spec.Grants) {
+		if s.Spec.Grants[name].Daily != nil && s.context.App.ledger == nil {
+			errs = append(errs, fmt.Errorf("grant %s: a daily limit needs an instance with management, which keeps the totals", name))
+		}
+	}
 	for name, p := range s.Spec.Principals {
 		for _, identity := range p.Identities {
 			s.owners[identity] = name
@@ -148,7 +153,7 @@ func (s *Snapshot) decided(q *Request, grant string) *Decision {
 	g := s.Spec.Grants[grant]
 	return &Decision{
 		Principal: q.Principal, Upstream: q.Upstream, Method: q.Method, Grant: grant,
-		origin: s.Spec.Upstreams[q.Upstream].Origin, identities: s.Spec.Principals[g.Principal].Identities, pattern: g.Path,
+		origin: s.Spec.Upstreams[q.Upstream].Origin, identities: s.Spec.Principals[g.Principal].Identities, pattern: g.Path, operation: g.Operation,
 	}
 }
 
@@ -194,6 +199,13 @@ func (s *Snapshot) candidates(q *Request) ([]string, Verdict) {
 		out = append(out, name)
 	}
 	return out, miss
+}
+
+// limited says whether the call may be one with a daily limit. Then its body tells whether it was sent before, and a
+// stop must not answer without knowing that.
+func (s *Snapshot) limited(d *Decision) bool {
+	names, _ := s.candidates(&Request{Principal: d.Principal, Upstream: d.Upstream, Method: d.Method, Target: d.Target, HasBody: true})
+	return slices.ContainsFunc(names, func(name string) bool { return s.Spec.Grants[name].Daily != nil })
 }
 
 func (g *Grant) judgesBody() bool { return g.Operation != "" || g.Fields != nil }

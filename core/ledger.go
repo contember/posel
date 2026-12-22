@@ -1,0 +1,201 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Daily bounds the sum of an amount over one day and lets each operation go out once.
+type Daily struct {
+	// Amount is the body's field with a whole number, such as a sum in minor units.
+	Amount string `json:"amount"`
+	Max    int64  `json:"max"`
+	// Once names the fields that identify one operation. A repeated one is not sent again.
+	Once []string `json:"once"`
+	// By names the fields that split the total, such as a merchant with a currency of its own.
+	By []string `json:"by,omitempty"`
+	// TimeZone says when the day starts, such as Europe/Prague. UTC when absent.
+	TimeZone string `json:"timeZone,omitempty"`
+
+	zone *time.Location
+}
+
+func (d *Daily) prepare(fields Rules) (err error) {
+	if d.Max <= 0 || d.Amount == "" || len(d.Once) == 0 {
+		return errors.New("amount, once and a max above zero are required")
+	}
+	for _, name := range slices.Concat([]string{d.Amount}, d.Once, d.By) {
+		// Each must be there exactly once, or the operation would have no identity or two amounts.
+		if r := fields[name]; r == nil || r.Optional || r.Repeat || strings.ContainsAny(name, "[]*") {
+			return fmt.Errorf("%q must be a required field of its own among fields", name)
+		}
+	}
+	if d.zone, err = time.LoadLocation(d.TimeZone); err != nil || d.TimeZone == "Local" {
+		return fmt.Errorf("unknown time zone %q", d.TimeZone)
+	}
+	return nil
+}
+
+// Outcome is what is known about a call that took from a limit.
+type Outcome string
+
+const (
+	// Unknown: the vendor may have carried it out. A person can find out and release the amount.
+	Unknown Outcome = "unknown"
+	// Done: the vendor's answer says that it carried it out.
+	Done Outcome = "done"
+	// NotDone is proven: nothing was sent, or the vendor says that it refused. Only this gives the amount back by itself.
+	NotDone Outcome = "not-done"
+)
+
+// Reservation is an amount taken from a day's limit before its call is sent. It stays unless the call is proven not to
+// have happened.
+type Reservation struct {
+	// ID is the operation, the same for every attempt at it.
+	ID string `json:"id"`
+	// Attempt is the one call that may give the amount back.
+	Attempt string `json:"attempt"`
+	// Counter is what the total belongs to: the vendor's operation and the values of `by`, whatever the spec calls them.
+	Counter string `json:"counter"`
+	Day     string `json:"day"`
+	Amount  int64  `json:"amount"`
+	// The rest is for people.
+	About     map[string]string `json:"about"`
+	Principal string            `json:"principal"`
+	Upstream  string            `json:"upstream"`
+	Grant     string            `json:"grant"`
+	Call      string            `json:"call"`
+	At        time.Time         `json:"at"`
+	// Until is when the call has ended for certain, even if its instance died and nobody wrote down how.
+	Until time.Time `json:"until"`
+}
+
+// Ledger takes and returns reservations. Every method is one transaction.
+type Ledger interface {
+	// Reserve adds the amount to the day's total unless that would pass max. The error says why nothing was reserved:
+	// ErrHeld, ErrOverLimit, ErrSuspensionsChanged when suspensions are no longer of the given version, or a failure of
+	// the store, after which the reservation may or may not be there. The same attempt again changes nothing and is no
+	// error, so a write whose answer was lost can be repeated.
+	Reserve(ctx context.Context, r Reservation, max, suspensions int64) error
+	// Settle writes down how the attempt ended, if it still holds the reservation. NotDone gives the amount back.
+	Settle(ctx context.Context, id, attempt string, o Outcome) error
+	// Earlier says whether an attempt other than the given one may have reached the vendor.
+	Earlier(ctx context.Context, id, attempt string) (bool, error)
+}
+
+var (
+	ErrHeld               = errors.New("the operation has a reservation")
+	ErrOverLimit          = errors.New("over the day's limit")
+	ErrSuspensionsChanged = errors.New("suspensions have changed")
+)
+
+const ledgerTimeout = 5 * time.Second
+
+// identity finds the operation of a judged call and the total it belongs to.
+func (d *Decision) identity(g *Grant) (id, counter string, about map[string]string) {
+	about = map[string]string{"operation": g.Operation}
+	pick := func(names []string) (out []string) {
+		for _, n := range names {
+			about[n] = d.Document.Value(n)
+			out = append(out, n, about[n])
+		}
+		return out
+	}
+	counter = digest(append([]string{d.origin, d.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}, pick(g.Daily.By)...))
+	return digest(append([]string{counter}, pick(g.Daily.Once)...)), counter, about
+}
+
+// reservation describes what a judged call takes from its grant's limit. It ends within `patience`.
+func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) (Reservation, *Failure) {
+	amount, err := strconv.ParseInt(d.Document.Value(g.Daily.Amount), 10, 64)
+	if err != nil || amount <= 0 {
+		// A negative amount would make room in the total.
+		return Reservation{}, Refuse("field-refused")
+	}
+	id, counter, about := d.identity(g)
+	return Reservation{
+		ID: id, Attempt: rand.Text(), Counter: counter,
+		Day: now.In(g.Daily.zone).Format(time.DateOnly), Amount: amount, About: about,
+		Principal: d.Principal, Upstream: d.Upstream, Grant: d.Grant, Call: d.CallID, At: now.UTC(), Until: now.UTC().Add(patience),
+	}, nil
+}
+
+func digest(parts []string) string {
+	raw, err := json.Marshal(parts)
+	if err != nil {
+		panic(err) // strings always marshal
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
+// reserve is the last step before sending. It returns where to say how the call ended, or why it must not go out.
+func (a *App) reserve(ctx context.Context, d *Decision, timeout time.Duration) (settle func(Outcome), f *Failure) {
+	if d.limited == nil {
+		return func(Outcome) {}, nil
+	}
+	r, f := d.reservation(d.limited, time.Now(), timeout+ledgerTimeout)
+	if f != nil {
+		return nil, f
+	}
+	d.attempt = r.Attempt
+	settle = func(o Outcome) { a.settler.end(r, o) }
+	if !a.settler.begin(r.Attempt) {
+		a.log.Error("too many calls wait for the state store to take how they ended; the call was not sent", "call", d.CallID)
+		return nil, stateUnavailable
+	}
+	reserving, cancel := context.WithTimeout(ctx, ledgerTimeout)
+	defer cancel()
+	err := a.ledger.Reserve(reserving, r, d.limited.Daily.Max, d.suspensions)
+	switch {
+	case err == nil:
+		return settle, nil
+	case errors.Is(err, ErrHeld):
+		f = alreadySent
+	case errors.Is(err, ErrOverLimit):
+		f = Refuse("daily-limit")
+	case errors.Is(err, ErrSuspensionsChanged):
+		f = RefuseStatus("suspensions-changed", 503)
+	default:
+		a.log.Error("the state store failed; the call was not sent", "call", d.CallID, "error", err)
+		settle(NotDone)
+		return nil, stateUnavailable
+	}
+	a.settler.drop(r.Attempt)
+	return nil, f
+}
+
+var (
+	alreadySent = &Failure{Result: MaybeSent, Reason: "already-sent", Status: http.StatusConflict}
+	// Without the store nobody knows whether this was the operation's first attempt.
+	stateUnavailable = &Failure{Result: MaybeSent, Reason: "state-unavailable", Status: http.StatusServiceUnavailable}
+)
+
+// whole makes a failure speak for the operation and not for this attempt alone. "Refused" would read as if nothing had
+// happened, although an earlier attempt may have reached the vendor.
+func (a *App) whole(ctx context.Context, d *Decision, f *Failure) *Failure {
+	if d.limited == nil || f.Result == MaybeSent {
+		return f
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledgerTimeout)
+	defer cancel()
+	id, _, _ := d.identity(d.limited)
+	switch earlier, err := a.ledger.Earlier(ctx, id, d.attempt); {
+	case err != nil:
+		a.log.Error("the state store failed; an earlier attempt is not ruled out", "call", d.CallID, "error", err)
+		return stateUnavailable
+	case earlier:
+		return alreadySent
+	}
+	return f
+}

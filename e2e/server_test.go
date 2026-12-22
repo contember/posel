@@ -445,9 +445,8 @@ func TestExamples(t *testing.T) {
 	if out, err := exec.Command(program, "check", "--config", "../examples/posel.yaml").CombinedOutput(); err != nil {
 		t.Errorf("%v %s", err, out)
 	}
-	w := newWorld(t)
-	o := options{addr: freeAddress(), spec: string(must(os.ReadFile("../examples/mail.yaml")))}
-	if out, err := exec.Command(program, "check", "--config", w.bootstrap(&o)).CombinedOutput(); err != nil {
-		t.Errorf("%v %s", err, out)
+	p := newWorld(t).controller(options{})
+	for _, spec := range []string{"mail", "gpwebpay"} {
+		p.ok("deployer", "validate", "-f", "../examples/"+spec+".yaml")
 	}
 }

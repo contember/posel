@@ -2,7 +2,7 @@
 
 An HTTP gateway for calls to external APIs. An application calls Posel instead of the vendor, so it never holds the vendor's keys, passwords or client certificates. Posel checks that the caller may perform the operation, adds the credentials and forwards the request.
 
-**Status:** early. It runs and is tested against local mocks; it has not carried production traffic. One kind of credential works so far, a bearer key.
+**Status:** early. It runs and is tested against local mocks; it has not carried production traffic. It can add a bearer key and sign requests of the GP webpay WS API.
 
 - [How it works](docs/how-it-works.md): the way of a call, what the application learns, management and limits.
 - [Backlog](docs/backlog.md): what was left out and why.
@@ -27,6 +27,8 @@ go test ./... -race
 ```
 
 The end-to-end tests build the binary and run it against mocks on localhost. They call no external service.
+
+Dependencies are updated by hand: Go and its modules in `go.mod`, the actions and `govulncheck` in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
 
 ## License
 

@@ -35,6 +35,7 @@ type Form struct {
 	Identities []Identity `json:"identities,omitempty"`
 	Method     string     `json:"method,omitempty"`
 	Path       string     `json:"path,omitempty"`
+	Operation  string     `json:"operation,omitempty"`
 }
 
 func (s *Spec) forms(kind string) (out []Form) {
@@ -49,7 +50,7 @@ func (s *Spec) forms(kind string) (out []Form) {
 		}
 	case "grant":
 		for name, g := range s.Grants {
-			out = append(out, Form{name, s.Upstreams[g.Upstream].Origin, s.Principals[g.Principal].Identities, g.Method, g.Path})
+			out = append(out, Form{name, s.Upstreams[g.Upstream].Origin, s.Principals[g.Principal].Identities, g.Method, g.Path, g.Operation})
 		}
 	}
 	return out
@@ -62,7 +63,7 @@ func (d *Decision) form(kind string) Form {
 	case "principal":
 		return Form{Name: d.Principal, Identities: d.identities}
 	}
-	return Form{d.Grant, d.origin, d.identities, d.Method, d.pattern}
+	return Form{d.Grant, d.origin, d.identities, d.Method, d.pattern, d.operation}
 }
 
 // Follow adds what the target is called and what it is in this spec. Without that, one edit could change the name and
@@ -103,7 +104,7 @@ func (s *Suspension) matches(f Form) bool {
 		case "principal":
 			return caller
 		}
-		return place && caller && have.Method == f.Method && samePattern(have.Path, f.Path)
+		return place && caller && have.Method == f.Method && have.Operation == f.Operation && samePattern(have.Path, f.Path)
 	})
 }
 
@@ -121,6 +122,7 @@ var anyParam = regexp.MustCompile(`\{[^/]*\}`)
 type brake struct {
 	mu      sync.Mutex
 	list    []Suspension
+	version int64
 	stopped bool
 	calls   map[*running]bool
 }
@@ -143,9 +145,9 @@ const cutTimeout = 2 * time.Second
 
 // set puts the stops in force and waits until no call they cut can write to a vendor: a cancelled one may still be
 // about to. It returns how many it did not wait for. A caller that is slow to take the end of its answer does not count.
-func (b *brake) set(list []Suspension) (left int) {
+func (b *brake) set(list []Suspension, version int64) (left int) {
 	b.mu.Lock()
-	b.list = slices.Clone(list)
+	b.list, b.version = slices.Clone(list), version
 	cut := b.cut()
 	b.mu.Unlock()
 	limit, cancel := context.WithTimeout(context.Background(), cutTimeout)
@@ -191,6 +193,7 @@ func (b *brake) covering(d *Decision) *Failure {
 func (b *brake) check(d *Decision) *Failure {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	d.suspensions = b.version
 	return b.covering(d)
 }
 
@@ -263,8 +266,10 @@ func CutReason(ctx context.Context) string {
 func (a *App) Running(kind, name string) []Form { return a.brake.running(kind, name) }
 
 // SetSuspensions replaces the operators' decisions and ends the running calls they cover. It returns how many of
-// those may still write to their vendor.
-func (a *App) SetSuspensions(list []Suspension) int { return a.brake.set(list) }
+// those may still write to their vendor. The version is the store's.
+func (a *App) SetSuspensions(list []Suspension, version int64) int {
+	return a.brake.set(list, version)
+}
 
 // onEnd runs f when ctx ends. After the returned function f does not run and is not running.
 func onEnd(ctx context.Context, f func()) (release func()) {

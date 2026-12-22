@@ -57,6 +57,7 @@ type Grant struct {
 	// Operation and Fields judge a body that the upstream's format has read. Without them the request must have none.
 	Operation string `json:"operation,omitempty"`
 	Fields    Rules  `json:"fields,omitempty"`
+	Daily     *Daily `json:"daily,omitempty"`
 
 	path []pathSegment
 }
@@ -258,6 +259,11 @@ func (g *Grant) prepare(u *Upstream) error {
 	for label, rules := range map[string]Rules{"params": g.Params, "query": g.Query, "fields": g.Fields} {
 		if err := rules.prepare(); err != nil {
 			return fmt.Errorf("%s.%w", label, err)
+		}
+	}
+	if g.Daily != nil {
+		if err := g.Daily.prepare(g.Fields); err != nil {
+			return fmt.Errorf("daily: %w", err)
 		}
 	}
 	if g.judgesBody() && u.Body == nil {

@@ -100,6 +100,21 @@ func effect(kind, key string) string {
 // grantEffect judges a changed line of a grant by the whole rule it belongs to: a limit alone does not say what the
 // rule allows. Whatever is not plainly narrower is not called so.
 func grantEffect(a, b *core.Grant, key string) string {
+	if key == "daily.max" && a.Daily != nil && b.Daily != nil {
+		if b.Daily.Max > a.Daily.Max {
+			return widens
+		}
+		return narrows
+	}
+	if strings.HasPrefix(key, "daily.") {
+		if b.Daily == nil {
+			return widens
+		}
+		if a.Daily == nil {
+			return narrows
+		}
+		return "the total and the memory of sent operations may start anew"
+	}
 	for _, part := range []struct {
 		label    string
 		from, to core.Rules

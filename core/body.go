@@ -25,6 +25,16 @@ func (d *Document) has(name string) bool {
 	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(f.Path, name) })
 }
 
+// Value is the field's value, or "" when there is none.
+func (d *Document) Value(path string) string {
+	for _, f := range d.Fields {
+		if f.Path == path {
+			return f.Value
+		}
+	}
+	return ""
+}
+
 // BodyFormat reads a whole body into fields. Its modules are of the kind `body`. It must refuse any body that
 // two parsers could read differently; what it returns is what the grant is judged on.
 type BodyFormat interface {

@@ -3,6 +3,7 @@
 package manage
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/contember/posel/core"
+	"github.com/contember/posel/state"
 )
 
 // The roles of the management API. A person can have several; none contains another.
@@ -27,7 +29,7 @@ const (
 // Controller changes the state and brings each change into effect.
 type Controller struct {
 	app   *core.App
-	store *Store
+	store state.Store
 	roles map[string][]string
 	log   *slog.Logger
 
@@ -36,7 +38,7 @@ type Controller struct {
 }
 
 // NewController takes the roles as a map from the URI SAN of a client certificate to what its holder may do.
-func NewController(app *core.App, store *Store, roles map[string][]string, log *slog.Logger) (*Controller, error) {
+func NewController(app *core.App, store state.Store, roles map[string][]string, log *slog.Logger) (*Controller, error) {
 	for who, list := range roles {
 		for _, r := range list {
 			if !slices.Contains([]string{Viewer, Operator, Deployer, Auditor}, r) {
@@ -49,18 +51,21 @@ func NewController(app *core.App, store *Store, roles map[string][]string, log *
 
 // Restore takes over the stored state. Suspensions come first and do not depend on the spec, so they hold even when
 // this binary cannot run the stored revision.
-func (c *Controller) Restore() error {
+func (c *Controller) Restore(ctx context.Context) error {
 	c.changes.Lock()
 	defer c.changes.Unlock()
-	if err := c.publish(); err != nil {
+	if err := c.publish(ctx); err != nil {
 		return err
 	}
-	active, err := c.store.Active()
-	if err != nil || active == 0 {
+	active, spec, err := c.current(ctx)
+	if err == nil && active == 0 {
+		c.log.Warn("the state holds no revision, so no traffic is accepted; if this is not the first start, its totals, sent operations and suspensions are lost too")
+		return nil
+	}
+	if err != nil && !errors.Is(err, errUnreadable) {
 		return err
 	}
 	var next *core.Snapshot
-	spec, err := c.store.SpecOf(active)
 	if err == nil {
 		next, err = c.app.Prepare(spec)
 	}
@@ -73,12 +78,12 @@ func (c *Controller) Restore() error {
 }
 
 // publish brings the stored suspensions into force and waits for the calls they cut.
-func (c *Controller) publish() error {
-	list, err := c.store.Suspensions()
+func (c *Controller) publish(ctx context.Context) error {
+	list, version, err := c.store.Suspensions(ctx)
 	if err != nil {
 		return err
 	}
-	if left := c.app.SetSuspensions(list); left > 0 {
+	if left := c.app.SetSuspensions(list, version); left > 0 {
 		c.log.Error("some calls may still reach their vendor after a stop", "calls", left)
 	}
 	return nil
@@ -86,11 +91,53 @@ func (c *Controller) publish() error {
 
 // reject records why a change was not made and returns the answer for its author. The change has not happened, so a
 // failing audit is reported and does not replace the answer.
-func (c *Controller) reject(r AuditRecord, status int, text string) error {
-	if err := c.store.Audit(r); err != nil {
+func (c *Controller) reject(ctx context.Context, r state.AuditRecord, status int, text string) error {
+	if err := c.store.Audit(ctx, r); err != nil {
 		c.log.Error("a refusal is not in the audit", "actor", r.Actor, "action", r.Action, "result", r.Result, "error", err)
 	}
 	return &problem{status, text}
+}
+
+// release believes a person about one attempt. What they looked up before says nothing about a later one.
+func (c *Controller) release(ctx context.Context, id, attempt, by, reason string) error {
+	err := state.ErrRunning
+	if !c.app.Holds(attempt) {
+		err = c.store.Release(ctx, id, attempt, by, reason)
+	}
+	refused := func(result string, status int, text string) error {
+		return c.reject(ctx, state.AuditRecord{Actor: by, Action: "release", Target: state.ReleaseTarget(id, attempt), Result: result, Reason: reason}, status, text)
+	}
+	switch {
+	case errors.Is(err, state.ErrNotFound):
+		return refused("unknown", http.StatusNotFound, "no such reservation")
+	case errors.Is(err, state.ErrOtherAttempt), errors.Is(err, state.ErrDone), errors.Is(err, state.ErrRunning):
+		return refused("conflict", http.StatusConflict, err.Error()+"; nothing was released")
+	}
+	return err
+}
+
+// errUnreadable: the revision is there, but this binary does not accept its spec.
+var errUnreadable = errors.New("the stored spec is not valid here")
+
+func readRevision(r *state.Revision) (*core.Spec, error) {
+	spec, err := core.ReadStored(r.Spec)
+	if err != nil {
+		return nil, fmt.Errorf("%w: revision %d: %w", errUnreadable, r.ID, err)
+	}
+	return spec, nil
+}
+
+// current is the stored revision, 0 with an empty spec before the first one.
+func (c *Controller) current(ctx context.Context) (int, *core.Spec, error) {
+	r, err := c.store.Active(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if r == nil {
+		return 0, &core.Spec{APIVersion: core.APIVersion}, nil
+	}
+	spec, err := readRevision(r)
+	return r.ID, spec, err
 }
 
 // problem is an error of the API.
@@ -109,8 +156,8 @@ type applied struct {
 
 // changesTo describes the way from the stored spec, `current`, to the next one. A stored spec this binary cannot read
 // must not keep its replacement out.
-func (c *Controller) changesTo(next *core.Spec) (revision int, current *core.Spec, unchanged bool, lines []string, err error) {
-	revision, current, err = c.store.Current()
+func (c *Controller) changesTo(ctx context.Context, next *core.Spec) (revision int, current *core.Spec, unchanged bool, lines []string, err error) {
+	revision, current, err = c.current(ctx)
 	if errors.Is(err, errUnreadable) {
 		return revision, nil, false, []string{fmt.Sprintf("! revision %d cannot be read here, so there is no comparison", revision)}, nil
 	}
@@ -124,20 +171,20 @@ func (c *Controller) changesTo(next *core.Spec) (revision int, current *core.Spe
 	return revision, current, unchanged, Diff(current, next), nil
 }
 
-func (c *Controller) apply(document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
+func (c *Controller) apply(ctx context.Context, document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
 	c.changes.Lock()
 	defer c.changes.Unlock()
-	record := AuditRecord{Actor: by, Action: actionOf(rollbackOf), Revision: expected}
+	record := state.AuditRecord{Actor: by, Action: state.ActionOf(rollbackOf), Revision: expected}
 	reject := func(result string, status int, text string) error {
 		record.Result = result
-		return c.reject(record, status, text)
+		return c.reject(ctx, record, status, text)
 	}
 	// What runs is what a restart would read.
 	spec, err := core.ReadStored(document.Canonical())
 	if err != nil {
 		return nil, reject("invalid", http.StatusUnprocessableEntity, err.Error())
 	}
-	active, current, unchanged, changes, err := c.changesTo(spec)
+	active, current, unchanged, changes, err := c.changesTo(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -154,32 +201,36 @@ func (c *Controller) apply(document *core.Spec, expected int, by string, rollbac
 	if unchanged {
 		// The same revision, which did not run until now.
 		record.Result = "activated"
-		if err := c.store.Audit(record); err != nil {
+		if err := c.store.Audit(ctx, record); err != nil {
 			next.Close()
 			return nil, err
 		}
 		c.app.Publish(next, active)
 		return &applied{Revision: active, Unchanged: true, Changes: append(changes, fmt.Sprintf("  revision %d runs now", active))}, nil
 	}
-	suspensions, err := c.store.Suspensions()
+	suspensions, _, err := c.store.Suspensions(ctx)
 	if err != nil {
 		next.Close()
 		return nil, err
 	}
-	for i := range suspensions {
+	var changed []core.Suspension
+	for _, x := range suspensions {
+		had := len(x.Forms)
 		// The one that is being replaced too: a stop made while it could not be read knows only a name.
 		if current != nil {
-			suspensions[i].Follow(current)
+			x.Follow(current)
 		}
-		suspensions[i].Follow(spec)
+		if x.Follow(spec); len(x.Forms) > had {
+			changed = append(changed, x)
+		}
 	}
-	r, err := c.store.Put(spec, suspensions, expected, by, rollbackOf)
+	r, err := c.store.Put(ctx, spec, changed, expected, by, rollbackOf)
 	if err != nil {
 		next.Close()
 		return nil, err
 	}
 	// The stops know the new names before the first call can use them.
-	if err := c.publish(); err != nil {
+	if err := c.publish(ctx); err != nil {
 		next.Close()
 		return nil, err
 	}
@@ -199,7 +250,7 @@ type suspended struct {
 	Warning string `json:"warning,omitempty"`
 }
 
-func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
+func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (*suspended, error) {
 	if q.Reason == "" || !slices.Contains(core.Kinds, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
@@ -210,20 +261,20 @@ func (c *Controller) suspend(q suspendRequest, by string) (*suspended, error) {
 		t := x.At.Add(time.Duration(q.Expires))
 		x.Expires = &t
 	}
-	if _, spec, err := c.store.Current(); err != nil {
+	if _, spec, err := c.current(ctx); err != nil {
 		// A stop must work even when the stored spec cannot be read.
 		c.log.Error("suspending without the spec", "error", err)
 		x.Follow(&core.Spec{})
 		x.Warning = "the stored spec cannot be read, so this stops the name alone: a repaired spec with another name escapes it"
 	} else if !x.Follow(spec) && !c.followRunning(x, spec) {
 		// In an incident a mistyped name must not look like a stop.
-		return nil, c.reject(AuditRecord{Actor: by, Action: "suspend", Target: q.Kind + "/" + q.Target, Result: "unknown", Reason: q.Reason},
+		return nil, c.reject(ctx, state.AuditRecord{Actor: by, Action: "suspend", Target: q.Kind + "/" + q.Target, Result: "unknown", Reason: q.Reason},
 			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", q.Kind, q.Target))
 	}
-	if err := c.store.Suspend(x.Suspension); err != nil {
+	if err := c.store.Suspend(ctx, x.Suspension); err != nil {
 		return nil, err
 	}
-	return x, c.publish()
+	return x, c.publish(ctx)
 }
 
 // followRunning is for a target that has left the spec and still has calls in progress.
@@ -234,15 +285,15 @@ func (c *Controller) followRunning(x *suspended, spec *core.Spec) bool {
 	return len(forms) > 0
 }
 
-func (c *Controller) resume(id, by string) error {
+func (c *Controller) resume(ctx context.Context, id, by string) error {
 	c.changes.Lock()
 	defer c.changes.Unlock()
-	if err := c.store.Resume(id, by); errors.Is(err, errNoSuspension) {
-		return &problem{http.StatusNotFound, err.Error()}
+	if err := c.store.Resume(ctx, id, by); errors.Is(err, state.ErrNotFound) {
+		return &problem{http.StatusNotFound, "no such suspension"}
 	} else if err != nil {
 		return err
 	}
-	return c.publish()
+	return c.publish(ctx)
 }
 
 type status struct {
@@ -251,13 +302,19 @@ type status struct {
 	Binary  string              `json:"binary"`
 	Modules []string            `json:"modules"`
 	Secrets []core.SecretStatus `json:"secrets"`
+	// Unwritten is how many calls with a daily limit have ended without the state knowing it yet.
+	Unwritten int `json:"unwrittenOutcomes"`
 }
 
-func (c *Controller) status() (*status, error) {
-	desired, err := c.store.Active()
+func (c *Controller) status(ctx context.Context) (*status, error) {
+	r, err := c.store.Active(ctx)
 	if err != nil {
 		return nil, err
 	}
+	desired := 0
+	if r != nil {
+		desired = r.ID
+	}
 	active, _ := c.app.Active()
-	return &status{Desired: desired, Active: active, Binary: core.Binary(), Modules: core.Modules(), Secrets: c.app.Secrets.Status()}, nil
+	return &status{Desired: desired, Active: active, Binary: core.Binary(), Modules: core.Modules(), Secrets: c.app.Secrets.Status(), Unwritten: c.app.Unwritten()}, nil
 }
