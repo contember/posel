@@ -208,6 +208,12 @@ func TestRules(t *testing.T) {
 		{Rule{Pattern: new("a|b")}, Field{Value: "ab", Kind: String}, false},
 		{Rule{Pattern: new("a")}, Field{Value: "a\n", Kind: String}, false},
 		{Rule{MaxLength: new(2)}, Field{Value: "áé", Kind: String}, true},
+		{Rule{EmptyArray: true}, Field{Kind: EmptyArray}, true},
+		{Rule{EmptyArray: true}, Field{Kind: EmptyObject}, false},
+		{Rule{EmptyArray: true}, Field{Kind: Null}, false},
+		{Rule{EmptyArray: true}, Field{Kind: String}, false},
+		{Rule{EmptyArray: true}, Field{Kind: Text}, false},
+		{Rule{Pattern: new("")}, Field{Kind: EmptyArray}, false},
 	} {
 		if err := c.rule.prepare(); err != nil {
 			t.Fatal(err)

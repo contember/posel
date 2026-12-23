@@ -44,6 +44,7 @@ func TestPlanMarksWhatWidens(t *testing.T) {
 		{"fields: {a: {}, b: {}}", "fields: {a: {}}", unsure},
 		{"query: {q: {max: 1}}", "query: {q: {max: 2}}", widens},
 		{"params: {id: {in: [x]}}", "query: {}", unsure},
+		{"fields: {a: {}, b: {}}", "fields: {a: {emptyArray: true}, b: {}}", ""},
 	} {
 		out := Diff(specWith(t, c.from), specWith(t, c.to))
 		var marks []string

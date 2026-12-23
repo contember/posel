@@ -117,6 +117,9 @@ func grantEffect(a, b *core.Grant, key string) string {
 		if a.Daily == nil {
 			return narrows
 		}
+		if key == "daily.total" {
+			return "the total starts anew"
+		}
 		return "the total and the memory of sent operations may start anew"
 	}
 	for _, part := range []struct {

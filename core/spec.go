@@ -174,7 +174,32 @@ func (s *Spec) check() error {
 			fail("grant %s: %w", name, err)
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, s.checkTotals()...)...)
+}
+
+// checkTotals makes a shared total mean one thing. A name that a single grant has is most likely misspelled, and two
+// names would let the limit through twice.
+func (s *Spec) checkTotals() (errs []error) {
+	type key struct{ upstream, total string }
+	sharing := map[key][]string{}
+	for _, name := range SortedKeys(s.Grants) {
+		g := s.Grants[name]
+		if g == nil || g.Daily == nil || g.Daily.Total == "" {
+			continue
+		}
+		of := key{g.Upstream, g.Daily.Total}
+		sharing[of] = append(sharing[of], name)
+		first := sharing[of][0]
+		if a := s.Grants[first].Daily; a.Max != g.Daily.Max || !slices.Equal(a.By, g.Daily.By) || a.TimeZone != g.Daily.TimeZone {
+			errs = append(errs, fmt.Errorf("grants %s and %s share daily.total %q: max, by and timeZone must be the same", first, name, of.total))
+		}
+	}
+	for of, names := range sharing {
+		if len(names) == 1 {
+			errs = append(errs, fmt.Errorf("grant %s: daily.total %q is in no other grant of the upstream; name it there too, or leave it out", names[0], of.total))
+		}
+	}
+	return errs
 }
 
 // mediaType is one exact type in lower case, without parameters.

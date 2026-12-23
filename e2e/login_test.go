@@ -289,6 +289,77 @@ func TestDailyLimitByOperationHeader(t *testing.T) {
 	expect("up to the limit", 1000, 6)
 }
 
+// Two operations that return money take from one total, and whoever joins them does not make Posel forget what was sent.
+func TestSharedDailyTotal(t *testing.T) {
+	t.Run("in a file", func(t *testing.T) { sharedDailyTotal(t, options{}) })
+	t.Run("in a table", func(t *testing.T) {
+		state, env, _ := table(t)
+		sharedDailyTotal(t, options{state: state, env: env})
+	})
+}
+
+func sharedDailyTotal(t *testing.T, o options) {
+	w := newWorld(t)
+	d := w.orderDesk()
+	p := w.controller(o)
+	spec := func(total string) string {
+		daily := "    daily: {amount: totalPrice.amount, max: 1000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague" + total + "}\n"
+		return w.orderSpec("", daily) + `  return:
+    principal: web
+    upstream: orders
+    method: POST
+    path: "/orders/{id}/returns"
+    fields: {items: {emptyArray: true}, totalPrice.amount: {min: 1, max: 1000}, totalPrice.currency: {in: [CZK, EUR]}}
+` + daily
+	}
+	send := func(what, operation, items string, amount int, currency string) answer {
+		return p.call(ask{method: "POST", host: orderHost, uri: "/orders/1/" + what, header: map[string]string{"X-Posel-Operation": operation},
+			body: fmt.Sprintf(`{"items":%s,"totalPrice":{"amount":%d,"currency":"%s"}}`, items, amount, currency)})
+	}
+	p.apply(spec(""), 0)
+	send("refunds", "operation-1", "[]", 700, "CZK").want(t, 200, "answered", "")
+	send("returns", "operation-1", "[]", 700, "CZK").want(t, 200, "answered", "")
+
+	shared := spec(", total: money-back")
+	if plan := p.ok("deployer", "plan", "-f", w.file("shared.yaml", shared)); strings.Count(plan, "[the total starts anew]") != 2 {
+		t.Errorf("the plan does not say it:\n%s", plan)
+	}
+	p.apply(shared, 1)
+	send("refunds", "operation-1", "[]", 700, "CZK").want(t, 409, "maybe-sent", "already-sent")
+	send("returns", "operation-1", "[]", 700, "CZK").want(t, 409, "maybe-sent", "already-sent")
+
+	d.change(func() { d.operation = func(rw http.ResponseWriter, r *http.Request) { respond(rw, 422, `{}`) } })
+	send("returns", "operation-2", "[]", 1000, "CZK").want(t, 422, "answered", "")
+	d.change(func() { d.operation = nil })
+	for _, items := range []string{`{}`, `null`, `""`, `0`, `[1]`, `[[]]`} {
+		send("returns", "operation-3", items, 1, "CZK").want(t, 403, "refused", "field-refused")
+	}
+	results := make(chan answer, 40)
+	for i := range 40 {
+		go func() {
+			results <- send([]string{"refunds", "returns"}[i%2], fmt.Sprintf("operation-1%02d", i), "[]", 100, "CZK")
+		}()
+	}
+	passed := 0
+	for range 40 {
+		if r := <-results; r.result == "answered" {
+			passed++
+		} else if r.reason != "daily-limit" {
+			t.Errorf("got %s", r)
+		}
+	}
+	if passed != 10 {
+		t.Errorf("%d operations of 100 passed a limit of 1000", passed)
+	}
+	send("refunds", "operation-4", "[]", 1000, "EUR").want(t, 200, "answered", "")
+	send("returns", "operation-4", "[]", 1, "EUR").want(t, 403, "refused", "daily-limit")
+	for _, g := range p.integrations().of(t, "orders").Grants[1:] {
+		if g.Daily == nil || len(g.Daily.Totals) != 2 || g.Daily.Totals[0].Taken != 1000 || g.Daily.Totals[1].Taken != 1000 {
+			t.Errorf("%s shows %+v", g.Name, g.Daily)
+		}
+	}
+}
+
 // A password the vendor refused is not tried by every call, which could lock the account. A new one is, at once.
 func TestRefusedLoginIsRemembered(t *testing.T) {
 	w := newWorld(t)

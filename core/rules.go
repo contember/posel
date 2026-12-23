@@ -19,7 +19,8 @@ const (
 	Number
 	Bool
 	Null
-	Empty
+	EmptyObject
+	EmptyArray
 )
 
 // Field is one leaf of a request body under its full path, e.g. `totalPrice.amount` or `to[]`.
@@ -40,6 +41,8 @@ type Rule struct {
 	MaxLength *int              `json:"maxLength,omitempty"`
 	Optional  bool              `json:"optional,omitempty"`
 	Repeat    bool              `json:"repeat,omitempty"`
+	// EmptyArray allows `[]` and nothing else, for a field that the vendor requires and the application never fills.
+	EmptyArray bool `json:"emptyArray,omitempty"`
 
 	in       []Field
 	pattern  *regexp.Regexp
@@ -55,6 +58,9 @@ func (r *Rule) prepare() error {
 	}
 	if r.MaxLength != nil && *r.MaxLength < 1 {
 		return errors.New("maxLength must be at least 1")
+	}
+	if r.EmptyArray && (r.In != nil || r.Pattern != nil || r.Min != nil || r.Max != nil || r.MaxLength != nil) {
+		return errors.New("emptyArray leaves no value that another limit could judge")
 	}
 	for _, raw := range r.In {
 		f, err := scalar(raw)
@@ -100,13 +106,18 @@ func scalar(raw json.RawMessage) (Field, error) {
 	if err != nil {
 		return Field{}, err
 	}
-	if len(fields) != 1 || fields[0].Path != "" || fields[0].Kind == Empty {
+	if len(fields) != 1 || fields[0].Path != "" || fields[0].empty() {
 		return Field{}, fmt.Errorf("`in` takes only strings, numbers and booleans")
 	}
 	return fields[0], nil
 }
 
+func (f Field) empty() bool { return f.Kind == EmptyObject || f.Kind == EmptyArray }
+
 func (r *Rule) allows(f Field) bool {
+	if r.EmptyArray {
+		return f.Kind == EmptyArray
+	}
 	if r.in != nil {
 		found := false
 		for _, want := range r.in {
@@ -118,7 +129,7 @@ func (r *Rule) allows(f Field) bool {
 			return false
 		}
 	}
-	if r.pattern != nil && (f.Kind == Empty || !r.pattern.MatchString(f.Value)) {
+	if r.pattern != nil && (f.empty() || !r.pattern.MatchString(f.Value)) {
 		return false
 	}
 	if r.MaxLength != nil && utf8.RuneCountInString(f.Value) > *r.MaxLength {

@@ -26,6 +26,8 @@ type Daily struct {
 	Once []string `json:"once"`
 	// By names the fields that split the total, such as a merchant with a currency of its own.
 	By []string `json:"by,omitempty"`
+	// Total names one total for several operations of the upstream. Without it each operation has its own.
+	Total string `json:"total,omitempty"`
 	// TimeZone says when the day starts, such as Europe/Prague. UTC when absent.
 	TimeZone string `json:"timeZone,omitempty"`
 
@@ -48,6 +50,9 @@ func (d *Daily) prepare(fields Rules) (err error) {
 		if r := fields[name]; r == nil || r.Optional || r.Repeat || strings.ContainsAny(name, "[]*") {
 			return fmt.Errorf("%q must be a required field of its own among fields", name)
 		}
+	}
+	if d.Total != "" && !idPattern.MatchString(d.Total) {
+		return fmt.Errorf("total %q: a name is lowercase letters, digits and hyphens", d.Total)
 	}
 	if d.zone, err = time.LoadLocation(d.TimeZone); err != nil || d.TimeZone == "Local" {
 		return fmt.Errorf("unknown time zone %q", d.TimeZone)
@@ -74,7 +79,7 @@ type Reservation struct {
 	ID string `json:"id"`
 	// Attempt is the one call that may give the amount back.
 	Attempt string `json:"attempt"`
-	// Counter is what the total belongs to: the vendor's operation and the values of `by`, whatever the spec calls them.
+	// Counter is what the total belongs to: the vendor's operation, or the name of a shared total, and the values of `by`.
 	Counter string `json:"counter"`
 	Day     string `json:"day"`
 	Amount  int64  `json:"amount"`
@@ -132,13 +137,25 @@ func (d *Decision) identity(g *Grant) (id, counter string, about map[string]stri
 		return out
 	}
 	pick(g.Daily.By)
-	counter = g.counter(d.origin, about)
-	return digest(slices.Concat([]string{counter}, parameters, pick(g.Daily.Once))), counter, about
+	// Without the name of a shared total: whoever adds one must not make Posel forget what it has sent.
+	own := g.ownCounter(d.origin, about)
+	return digest(slices.Concat([]string{own}, parameters, pick(g.Daily.Once))), g.counter(d.origin, about), about
 }
 
 // counter names the total of the calls that have these values of `by`.
 func (g *Grant) counter(origin string, about map[string]string) string {
-	parts := []string{origin, g.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}
+	if g.Daily.Total == "" {
+		return g.ownCounter(origin, about)
+	}
+	// No method is called `total`, so this is never the counter of one operation.
+	return g.split([]string{origin, "total", g.Daily.Total}, about)
+}
+
+func (g *Grant) ownCounter(origin string, about map[string]string) string {
+	return g.split([]string{origin, g.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}, about)
+}
+
+func (g *Grant) split(parts []string, about map[string]string) string {
 	for _, n := range g.Daily.By {
 		parts = append(parts, n, about[n])
 	}

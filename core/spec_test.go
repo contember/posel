@@ -25,7 +25,7 @@ func TestStoredSpecKeepsItsMeaning(t *testing.T) {
 		"fields: {a: {max: 123456789012345678.123456789}}", "fields: {a: {max: 123456789012345678.123456788}}",
 		"fields: {a: {in: [1.0]}}", "fields: {a: {in: [1]}}", `fields: {a: {in: ["1"]}}`, "fields: {a: {in: [9007199254740993]}}",
 		"fields: {a: {in: [2020-01-01]}}", "fields: {a: {in: [\"\\x7f\\u0085\\u2028\U0001f600<&>\"]}}", "fields: {a: {in: [true, null-ish]}}",
-		"fields: {a: {}}", "fields: {a: {optional: true}}", "query: {q: {max: 9007199254740995}}", "",
+		"fields: {a: {}}", "fields: {a: {optional: true}}", "fields: {a: {emptyArray: true}}", "query: {q: {max: 9007199254740995}}", "",
 	} {
 		spec, err := ParseSpec([]byte(withRules(rules)))
 		if err != nil {
@@ -76,6 +76,7 @@ func TestEmptyLimitsAreRefused(t *testing.T) {
 		"fields: {a: {max: 0x10}}": "plain decimal", "fields: {a: {max: 1e3}}": "plain decimal", "fields: {a: {max: 1_000}}": "plain decimal",
 		"fields: {a: {max: 010}}": "plain decimal", "fields: {a: {max: .inf}}": "plain decimal",
 		"fields: {a: &x {max: 1}, b: *x}": "aliases", "fields: {a: {max: 1}, a: {max: 2}}": "already defined", "fields: {1: {}}": "quote it",
+		"fields: {a: {emptyArray: true, in: [x]}}": "emptyArray", "fields: {a: {emptyArray: true, maxLength: 1}}": "emptyArray",
 	} {
 		if _, err := ParseSpec([]byte(withRules(rules))); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", rules, err, want)
@@ -94,6 +95,31 @@ func TestEmptyLimitsAreRefused(t *testing.T) {
 	}
 	if spec.Grants["pay"].Fields["a"].allows(Field{Value: "x", Kind: String}) {
 		t.Error("an empty pattern allows anything")
+	}
+}
+
+// A shared total has one meaning in all its grants, and a misspelled name does not become a second limit.
+func TestSharedTotalIsOne(t *testing.T) {
+	grants := func(refund, back string) string {
+		grant := func(name, daily string) string {
+			return "  " + name + `: {principal: web, upstream: shop, method: POST, path: /` + name + `, fields: {id: {}, amount: {}, currency: {}}, daily: {amount: amount, once: [id], ` + daily + "}}\n"
+		}
+		head, _, _ := strings.Cut(oneGrant, "  pay:")
+		return head + grant("refund", refund) + grant("return", back)
+	}
+	const shared = "max: 10, by: [currency], timeZone: Europe/Prague, total: money-back"
+	for back, want := range map[string]string{
+		shared:                                 "",
+		"max: 20":                              "in no other grant",
+		"max: 10, total: moneyb":               "in no other grant",
+		"max: 10, total: Money":                "a name is lowercase",
+		strings.Replace(shared, "10", "20", 1): "must be the same",
+		strings.Replace(shared, "[currency]", "[amount]", 1): "must be the same",
+		strings.Replace(shared, "Prague", "London", 1):       "must be the same",
+	} {
+		if _, err := ParseSpec([]byte(grants(shared, back))); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", back, err, want)
+		}
 	}
 }
 
