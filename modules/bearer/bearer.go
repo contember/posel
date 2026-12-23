@@ -28,6 +28,9 @@ func (b *Bearer) Apply(ctx context.Context, call *core.Call) error {
 	if err != nil {
 		return err
 	}
+	if err := core.CheckWord(token); err != nil {
+		return err
+	}
 	call.SetHeader("Authorization", "Bearer "+token, token)
 	return nil
 }

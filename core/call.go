@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"regexp"
 	"time"
 )
 
@@ -51,6 +53,17 @@ type Call struct {
 func (c *Call) SetHeader(name, value string, secrets ...string) {
 	c.Header.Set(name, value)
 	c.Sensitive(append(secrets, value)...)
+}
+
+var word = regexp.MustCompile(`^[\x21-\x7e]+$`)
+
+// CheckWord refuses a secret that a header cannot carry, such as one with a line end inside, and one with a space: a
+// vendor may repeat the key without the word before it, and the mask would not know it.
+func CheckWord(secret string) error {
+	if !word.MatchString(secret) {
+		return errors.New("the secret is not one word of plain characters")
+	}
+	return nil
 }
 
 // Sensitive registers values that must not come back in the answer.
