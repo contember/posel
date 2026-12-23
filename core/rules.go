@@ -170,14 +170,23 @@ func (rs Rules) find(path string) *Rule {
 	var found *Rule
 	longest := -1
 	for name, r := range rs {
-		if prefix, ok := strings.CutSuffix(name, ".**"); ok && len(prefix) > longest && within(path, prefix) {
+		prefix, tree := strings.CutSuffix(name, ".**")
+		if !within(path, prefix) {
+			continue
+		}
+		switch {
+		case r.EmptyArray && !tree && len(prefix) >= longest:
+			// What lies in the array has a path of its own, which a wider rule must not let through.
+			found, longest = nil, len(prefix)
+		case tree && len(prefix) > longest:
 			found, longest = r, len(prefix)
 		}
 	}
 	// Some vendors read names without regard to case. `Total` must not pass by a wide rule beside one for `total`.
 	folded := foldCase(path)
-	for name := range rs {
+	for name, r := range rs {
 		prefix, tree := strings.CutSuffix(name, ".**")
+		tree = tree || r.EmptyArray
 		if len(prefix) > longest && (folded == foldCase(prefix) || tree && within(folded, foldCase(prefix))) {
 			return nil
 		}

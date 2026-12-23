@@ -321,7 +321,7 @@ func sharedDailyTotal(t *testing.T, o options) {
 	send("returns", "operation-1", "[]", 700, "CZK").want(t, 200, "answered", "")
 
 	shared := spec(", total: money-back")
-	if plan := p.ok("deployer", "plan", "-f", w.file("shared.yaml", shared)); strings.Count(plan, "[the total starts anew]") != 2 {
+	if plan := p.ok("deployer", "plan", "-f", w.file("shared.yaml", shared)); strings.Count(plan, "[counts in another total from now on]") != 2 {
 		t.Errorf("the plan does not say it:\n%s", plan)
 	}
 	p.apply(shared, 1)

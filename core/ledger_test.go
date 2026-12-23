@@ -62,6 +62,22 @@ func TestReservation(t *testing.T) {
 	if next := take(decision("A", "2", "5"), now); next.ID == first.ID || next.Counter != first.Counter {
 		t.Error("another operation must have its own reservation in the same total")
 	}
+	// The plan shows no change when only the order of names does, so nothing may depend on it.
+	written := func(once, by []string) Reservation {
+		g := &Grant{Path: "/refunds", Daily: &Daily{Amount: "amount", Max: 1000, Once: once, By: by}}
+		if err := g.Daily.prepare(Rules{"merchant": {}, "id": {}, "amount": {}}); err != nil {
+			t.Fatal(err)
+		}
+		r, f := decision("A", "1", "5").reservation(g, now, time.Minute)
+		if f != nil {
+			t.Fatal(f)
+		}
+		return r
+	}
+	a, b := written([]string{"id", "amount"}, []string{"merchant", "id"}), written([]string{"amount", "id"}, []string{"id", "merchant", "id"})
+	if a.ID != b.ID || a.Counter != b.Counter {
+		t.Error("the order of names makes another operation or total")
+	}
 	// The page finds the total of a grant by the same rule.
 	spec := &Spec{Upstreams: map[string]*Upstream{"cards": {Origin: "https://cards.example.com"}, "other": {Origin: "https://other.example.com"}}, Grants: map[string]*Grant{}}
 	for name, upstream := range map[string]string{"refund": "cards", "elsewhere": "other"} {

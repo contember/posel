@@ -32,6 +32,8 @@ type Daily struct {
 	TimeZone string `json:"timeZone,omitempty"`
 
 	zone *time.Location
+	// once and by without order and repetition: to write the names another way must not make a new total or operation.
+	once, by []string
 }
 
 func (d *Daily) prepare(fields Rules) (err error) {
@@ -54,6 +56,7 @@ func (d *Daily) prepare(fields Rules) (err error) {
 	if d.Total != "" && !idPattern.MatchString(d.Total) {
 		return fmt.Errorf("total %q: a name is lowercase letters, digits and hyphens", d.Total)
 	}
+	d.once, d.by = slices.Compact(slices.Sorted(slices.Values(d.Once))), slices.Compact(slices.Sorted(slices.Values(d.By)))
 	if d.zone, err = time.LoadLocation(d.TimeZone); err != nil || d.TimeZone == "Local" {
 		return fmt.Errorf("unknown time zone %q", d.TimeZone)
 	}
@@ -136,10 +139,10 @@ func (d *Decision) identity(g *Grant) (id, counter string, about map[string]stri
 		}
 		return out
 	}
-	pick(g.Daily.By)
+	pick(g.Daily.by)
 	// Without the name of a shared total: whoever adds one must not make Posel forget what it has sent.
 	own := g.ownCounter(d.origin, about)
-	return digest(slices.Concat([]string{own}, parameters, pick(g.Daily.Once))), g.counter(d.origin, about), about
+	return digest(slices.Concat([]string{own}, parameters, pick(g.Daily.once))), g.counter(d.origin, about), about
 }
 
 // counter names the total of the calls that have these values of `by`.
@@ -156,7 +159,7 @@ func (g *Grant) ownCounter(origin string, about map[string]string) string {
 }
 
 func (g *Grant) split(parts []string, about map[string]string) string {
-	for _, n := range g.Daily.By {
+	for _, n := range g.Daily.by {
 		parts = append(parts, n, about[n])
 	}
 	return digest(parts)
@@ -167,7 +170,7 @@ func (g *Grant) split(parts []string, about map[string]string) string {
 func (s *Spec) TakesFrom(r *Reservation, grant string) (by map[string]string, ok bool) {
 	g := s.Grants[grant]
 	by = map[string]string{}
-	for _, n := range g.Daily.By {
+	for _, n := range g.Daily.by {
 		by[n] = r.About[n]
 	}
 	return by, r.Counter == g.counter(s.Upstreams[g.Upstream].Origin, by)

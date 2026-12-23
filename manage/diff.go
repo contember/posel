@@ -118,7 +118,7 @@ func grantEffect(a, b *core.Grant, key string) string {
 			return narrows
 		}
 		if key == "daily.total" {
-			return "the total starts anew"
+			return "counts in another total from now on"
 		}
 		return "the total and the memory of sent operations may start anew"
 	}

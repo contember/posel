@@ -254,6 +254,39 @@ func TestRulesOnStructure(t *testing.T) {
 	}
 }
 
+// A wider rule does not open the array that a narrower one wants empty. A rule for its elements does.
+func TestEmptyArrayUnderAWiderRule(t *testing.T) {
+	for _, c := range []struct{ body, more, want string }{
+		{`{"order":{"items":[],"note":"x"}}`, "", ""},
+		{`{"order":{"note":"x"}}`, "", ""},
+		{`{"order":{"items":[1]}}`, "", "order.items[]"},
+		{`{"order":{"items":[[]]}}`, "", "order.items[]"},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "", "order.items[].sku"},
+		{`{"order":{"items":{"sku":"a"}}}`, "", "order.items.sku"},
+		{`{"order":{"Items":[1]}}`, "", "order.Items[]"},
+		{`{"order":{"items":[1]}}`, "order.items.**", "order.items[]"},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "order.items[].sku", ""},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "order.items[].**", ""},
+	} {
+		rules := Rules{"order.**": {}, "order.items": {EmptyArray: true, Optional: true}}
+		if c.more != "" {
+			rules[c.more] = &Rule{Optional: true}
+		}
+		if err := rules.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		fields, err := FlattenJSON([]byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 50 {
+			if got := rules.check(fields); got != c.want {
+				t.Fatalf("%s with %q: got %q, want %q", c.body, c.more, got, c.want)
+			}
+		}
+	}
+}
+
 func TestOriginHasOneSpelling(t *testing.T) {
 	for origin, want := range map[string]bool{
 		"https://shop.example.com":        true,
