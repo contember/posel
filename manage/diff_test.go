@@ -45,6 +45,8 @@ func TestPlanMarksWhatWidens(t *testing.T) {
 		{"query: {q: {max: 1}}", "query: {q: {max: 2}}", widens},
 		{"params: {id: {in: [x]}}", "query: {}", unsure},
 		{"fields: {a: {}, b: {}}", "fields: {a: {emptyArray: true}, b: {}}", ""},
+		{"fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [a, b]}", "fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [b, a]}", "the total and the memory of sent operations may start anew"},
+		{"fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [n], by: [a, b]}", "fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [n], by: [b, a]}", "the total and the memory of sent operations may start anew"},
 	} {
 		out := Diff(specWith(t, c.from), specWith(t, c.to))
 		var marks []string

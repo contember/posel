@@ -255,6 +255,12 @@ func flattenTree(path string, v any, out map[string]string) {
 			flattenTree(k, child, out)
 		}
 	case []any:
+		if path == "daily.once" || path == "daily.by" {
+			// Their order is a part of the total and of an operation's identity.
+			raw, _ := json.Marshal(v)
+			out[path] = string(raw)
+			return
+		}
 		for i, child := range v {
 			// A list of plain values is a set to the reader: name the member, not its position.
 			if _, nested := child.(map[string]any); nested {

@@ -190,7 +190,7 @@ func (s *Spec) checkTotals() (errs []error) {
 		of := key{g.Upstream, g.Daily.Total}
 		sharing[of] = append(sharing[of], name)
 		first := sharing[of][0]
-		if a := s.Grants[first].Daily; a.Max != g.Daily.Max || !slices.Equal(a.by, g.Daily.by) || a.TimeZone != g.Daily.TimeZone {
+		if a := s.Grants[first].Daily; a.Max != g.Daily.Max || !slices.Equal(a.By, g.Daily.By) || a.TimeZone != g.Daily.TimeZone {
 			errs = append(errs, fmt.Errorf("grants %s and %s share daily.total %q: max, by and timeZone must be the same", first, name, of.total))
 		}
 	}
