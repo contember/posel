@@ -35,8 +35,6 @@ jobs:
           test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
           go mod tidy -diff
           go mod verify
-      - name: The image is built with the Go that is tested here
-        run: grep -F "FROM --platform=\$BUILDPLATFORM golang:$(go env GOVERSION | sed 's/^go//')-" Dockerfile
       - run: go vet ./...
       - run: go build ./...
       - name: Tests with the race detector
@@ -66,5 +64,10 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --tag posel .
+      - name: The image is built with the Go that the tests run on
+        run: |
+          built=$(docker run --rm "$(docker build --quiet --target build .)" go env GOVERSION)
+          tested=go$(sed -n 's/^go //p' go.mod)
+          test "$built" = "$tested" || { echo "::error::Dockerfile builds with $built, go.mod names $tested"; exit 1; }
       - name: The image starts as it is meant to run
         run: docker run --rm --read-only --cap-drop ALL --volume "$PWD/examples:/etc/posel:ro" posel check --config /etc/posel/posel.yaml
