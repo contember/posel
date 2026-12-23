@@ -33,7 +33,7 @@ docker run -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local
 POSEL_TEST_DYNAMODB=http://127.0.0.1:8000 go test ./...
 ```
 
-Dependencies are updated by hand: Go and its modules in `go.mod`, the base images in `Dockerfile`, and the actions, `govulncheck` and DynamoDB Local in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
+Dependabot opens a pull request once a week for the Go modules, for the base images in `Dockerfile` and for the actions. It does not raise the Go version in `go.mod` by itself: CI fails on its pull request with a new Go image until a person writes the same version there. `govulncheck` and DynamoDB Local in `.github/workflows/ci.yml` are updated by hand. CI looks for known vulnerabilities on every pull request and once a week.
 
 ## License
 

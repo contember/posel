@@ -35,6 +35,8 @@ jobs:
           test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
           go mod tidy -diff
           go mod verify
+      - name: The image is built with the Go that is tested here
+        run: grep -F "FROM --platform=\$BUILDPLATFORM golang:$(go env GOVERSION | sed 's/^go//')-" Dockerfile
       - run: go vet ./...
       - run: go build ./...
       - name: Tests with the race detector
