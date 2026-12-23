@@ -127,6 +127,7 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 
 	failed := make(chan error, 3)
 	var management *listener
+	fix := func() error { return nil }
 	if m := b.Management; m != nil {
 		controller, err := newController(app, store, m, logger)
 		if err != nil {
@@ -141,8 +142,11 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 			if err != nil {
 				return err
 			}
-			if err := controller.Fix(ctx, spec); err != nil {
-				return fmt.Errorf("%s: %w", m.Spec, err)
+			fix = func() error {
+				if err := controller.Fix(ctx, spec); err != nil {
+					return fmt.Errorf("%s: %w", m.Spec, err)
+				}
+				return nil
 			}
 		}
 		if m.State.DynamoDB != nil {
@@ -179,19 +183,26 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 		return err
 	}
 	defer proxy.close()
+	var probes net.Listener
+	if b.Health != "" {
+		if probes, err = new(net.ListenConfig).Listen(ctx, "tcp", b.Health); err != nil {
+			return fmt.Errorf("health: %w", err)
+		}
+		defer probes.Close()
+	}
+	// The others that share the state follow what this stores, so an instance that cannot serve must have ended by now.
+	if err := fix(); err != nil {
+		return err
+	}
 	for _, l := range []*listener{management, proxy} {
 		if l != nil {
 			go func() { failed <- l.server.Serve(l.socket) }()
 		}
 	}
-	if b.Health != "" {
-		socket, err := new(net.ListenConfig).Listen(ctx, "tcp", b.Health)
-		if err != nil {
-			return fmt.Errorf("health: %w", err)
-		}
+	if probes != nil {
 		checks := &http.Server{Handler: health(ctx, app), ReadTimeout: healthTimeout, WriteTimeout: healthTimeout, MaxHeaderBytes: 8 << 10, ErrorLog: app.LibraryLog()}
 		defer checks.Close()
-		go func() { failed <- checks.Serve(socket) }()
+		go func() { failed <- checks.Serve(probes) }()
 	}
 	logger.Info("listening", "address", b.Listen, "binary", core.Binary())
 
