@@ -208,6 +208,12 @@ func TestRules(t *testing.T) {
 		{Rule{Pattern: new("a|b")}, Field{Value: "ab", Kind: String}, false},
 		{Rule{Pattern: new("a")}, Field{Value: "a\n", Kind: String}, false},
 		{Rule{MaxLength: new(2)}, Field{Value: "áé", Kind: String}, true},
+		{Rule{EmptyArray: true}, Field{Kind: EmptyArray}, true},
+		{Rule{EmptyArray: true}, Field{Kind: EmptyObject}, false},
+		{Rule{EmptyArray: true}, Field{Kind: Null}, false},
+		{Rule{EmptyArray: true}, Field{Kind: String}, false},
+		{Rule{EmptyArray: true}, Field{Kind: Text}, false},
+		{Rule{Pattern: new("")}, Field{Kind: EmptyArray}, false},
 	} {
 		if err := c.rule.prepare(); err != nil {
 			t.Fatal(err)
@@ -243,6 +249,39 @@ func TestRulesOnStructure(t *testing.T) {
 		for range 50 {
 			if got := rules.check(fields); got != c.want {
 				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
+			}
+		}
+	}
+}
+
+// A wider rule does not open the array that a narrower one wants empty. A rule for its elements does.
+func TestEmptyArrayUnderAWiderRule(t *testing.T) {
+	for _, c := range []struct{ body, more, want string }{
+		{`{"order":{"items":[],"note":"x"}}`, "", ""},
+		{`{"order":{"note":"x"}}`, "", ""},
+		{`{"order":{"items":[1]}}`, "", "order.items[]"},
+		{`{"order":{"items":[[]]}}`, "", "order.items[]"},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "", "order.items[].sku"},
+		{`{"order":{"items":{"sku":"a"}}}`, "", "order.items.sku"},
+		{`{"order":{"Items":[1]}}`, "", "order.Items[]"},
+		{`{"order":{"items":[1]}}`, "order.items.**", "order.items[]"},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "order.items[].sku", ""},
+		{`{"order":{"items":[{"sku":"a"}]}}`, "order.items[].**", ""},
+	} {
+		rules := Rules{"order.**": {}, "order.items": {EmptyArray: true, Optional: true}}
+		if c.more != "" {
+			rules[c.more] = &Rule{Optional: true}
+		}
+		if err := rules.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		fields, err := FlattenJSON([]byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 50 {
+			if got := rules.check(fields); got != c.want {
+				t.Fatalf("%s with %q: got %q, want %q", c.body, c.more, got, c.want)
 			}
 		}
 	}

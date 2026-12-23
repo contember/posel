@@ -117,6 +117,9 @@ func grantEffect(a, b *core.Grant, key string) string {
 		if a.Daily == nil {
 			return narrows
 		}
+		if key == "daily.total" {
+			return "counts in another total from now on"
+		}
 		return "the total and the memory of sent operations may start anew"
 	}
 	for _, part := range []struct {
@@ -252,6 +255,12 @@ func flattenTree(path string, v any, out map[string]string) {
 			flattenTree(k, child, out)
 		}
 	case []any:
+		if path == "daily.once" || path == "daily.by" {
+			// The order of both is a part of an operation's identity, that of `by` of the total too.
+			raw, _ := json.Marshal(v)
+			out[path] = string(raw)
+			return
+		}
 		for i, child := range v {
 			// A list of plain values is a set to the reader: name the member, not its position.
 			if _, nested := child.(map[string]any); nested {

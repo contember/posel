@@ -164,7 +164,11 @@ func (f *flattener) value(path, at string, depth int) error {
 			return err
 		}
 		if empty {
-			return f.leaf(Field{Path: path, At: at, Kind: Empty})
+			kind := EmptyObject
+			if v == '[' {
+				kind = EmptyArray
+			}
+			return f.leaf(Field{Path: path, At: at, Kind: kind})
 		}
 	case string:
 		// Go replaces an unpaired surrogate; another parser may keep it.

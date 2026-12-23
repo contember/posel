@@ -31,5 +31,16 @@ grants:
       totalPrice.amount: {min: 1, max: 1000000}
       totalPrice.currency: {in: [CZK, EUR]}
       reason: {maxLength: 200}
-    # The application names each refund in the header X-Posel-Operation.
-    daily: {amount: totalPrice.amount, max: 5000000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague}
+    # The application names each refund in the header X-Posel-Operation. Refunds and returned goods share one total.
+    daily: {amount: totalPrice.amount, max: 5000000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague, total: money-back}
+  return:
+    principal: web
+    upstream: orders
+    method: POST
+    path: "/orders/{id}/returns"
+    fields:
+      # This vendor requires the list; the application returns an amount alone.
+      items: {emptyArray: true}
+      totalPrice.amount: {min: 1, max: 1000000}
+      totalPrice.currency: {in: [CZK, EUR]}
+    daily: {amount: totalPrice.amount, max: 5000000, once: [X-Posel-Operation], by: [totalPrice.currency], timeZone: Europe/Prague, total: money-back}
