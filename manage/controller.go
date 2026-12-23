@@ -58,7 +58,7 @@ func NewController(app *core.App, store state.Store, roles map[string][]string, 
 			}
 		}
 	}
-	return &Controller{app: app, store: store, roles: roles, log: log, patience: 10 * time.Second, remind: time.Minute}, nil
+	return &Controller{app: app, store: store, roles: roles, log: log, days: days{shared: 5 * time.Second}, patience: 10 * time.Second, remind: time.Minute}, nil
 }
 
 // Admit lets in applications that prove themselves by a token instead of a certificate. The callers are a map from the

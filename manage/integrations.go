@@ -114,6 +114,14 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 	if spec == nil {
 		return out, nil
 	}
+	// One request reads a day once, however long that takes, and all its grants show the same reading.
+	read := map[string]*state.Limits{}
+	day := func(day string) (_ *state.Limits, err error) {
+		if read[day] == nil {
+			read[day], err = c.days.read(ctx, c.store, day)
+		}
+		return read[day], err
+	}
 	for _, name := range core.SortedKeys(spec.Upstreams) {
 		i := integration{
 			Upstream: name, Origin: spec.Upstreams[name].Origin, State: open, Suspensions: []stop{}, Credentials: credentials[name],
@@ -149,7 +157,7 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 				passing++
 			}
 			if g.Daily != nil {
-				if s.Daily, err = c.daily(ctx, spec, grant, now); err != nil {
+				if s.Daily, err = daily(spec, grant, now, day); err != nil {
 					return nil, err
 				}
 			}
@@ -179,18 +187,18 @@ func callsOf(origin string, reports []state.Report) calls {
 	return out
 }
 
-func (c *Controller) daily(ctx context.Context, spec *core.Spec, grant string, now time.Time) (*dailyStatus, error) {
+func daily(spec *core.Spec, grant string, now time.Time, read func(day string) (*state.Limits, error)) (*dailyStatus, error) {
 	day := spec.Grants[grant].Daily.Day(now)
 	date, err := time.Parse(time.DateOnly, day)
 	if err != nil {
 		return nil, err
 	}
 	before := date.AddDate(0, 0, -1).Format(time.DateOnly)
-	today, err := c.days.read(ctx, c.store, day)
+	today, err := read(day)
 	if err != nil {
 		return nil, err
 	}
-	yesterday, err := c.days.read(ctx, c.store, before)
+	yesterday, err := read(before)
 	if err != nil {
 		return nil, err
 	}
@@ -199,16 +207,15 @@ func (c *Controller) daily(ctx context.Context, spec *core.Spec, grant string, n
 	return out, nil
 }
 
-const (
-	// shared is how long one reading of a day serves all who ask.
-	shared = 5 * time.Second
-	// longestReading bounds one. It goes on when the one who asked first leaves, so the others need not start anew.
-	longestReading = 30 * time.Second
-)
+// longestReading bounds one. It goes on when the one who asked first leaves, so the others need not start anew.
+const longestReading = 30 * time.Second
 
 // days joins the requests that need the same day. A reading takes as many reads as the day has operations, from the
 // table that the calls need too.
 type days struct {
+	// shared is how long one reading of a day serves all who ask.
+	shared time.Duration
+
 	mu    sync.Mutex
 	known map[string]reading
 }
@@ -222,7 +229,7 @@ type reading struct {
 func (d *days) read(ctx context.Context, store state.Store, day string) (*state.Limits, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	maps.DeleteFunc(d.known, func(_ string, r reading) bool { return time.Since(r.at) >= shared })
+	maps.DeleteFunc(d.known, func(_ string, r reading) bool { return time.Since(r.at) >= d.shared })
 	r, ok := d.known[day]
 	if !ok {
 		if ctx.Err() != nil {

@@ -190,7 +190,7 @@ func (s *slowDays) Limits(ctx context.Context, day string) (*state.Limits, error
 // Many who look at once cost the table one reading, also when the first of them leaves and when it fails.
 func TestReadingOfADayIsShared(t *testing.T) {
 	for name, fails := range map[string]error{"it works": nil, "it fails": errors.New("no table")} {
-		store, d := &slowDays{err: fails}, &days{}
+		store, d := &slowDays{err: fails}, &days{shared: time.Minute}
 		var all sync.WaitGroup
 		for range 20 {
 			all.Go(func() {
@@ -207,11 +207,43 @@ func TestReadingOfADayIsShared(t *testing.T) {
 		}
 		_, _ = d.read(t.Context(), store, "2026-03-02")
 		r := d.known["2026-03-01"]
-		r.at = r.at.Add(-shared)
+		r.at = r.at.Add(-d.shared)
 		d.known["2026-03-01"] = r
 		_, _ = d.read(t.Context(), store, "2026-03-01")
 		if n := store.readings.Load(); n != 3 {
 			t.Errorf("%s: %d readings of another day and of an old one", name, n)
+		}
+	}
+}
+
+// Reading a day takes longer than a reading is shared. One request still reads each day once, whatever the number of
+// grants, and the next one gets new numbers.
+func TestSlowReadingServesAllGrants(t *testing.T) {
+	i := newInstance(t, filepath.Join(t.TempDir(), "state.db"))
+	const limit = "daily: {amount: amount, max: 1000, once: [key], by: [merchant]}\n"
+	grants := twoShops
+	for _, name := range []string{"cancel", "return"} {
+		grants += "  " + name + ": {principal: jobs, upstream: shop, method: POST, path: /" + name + ", fields: {key: {}, merchant: {}, amount: {}}, " + strings.TrimSpace(limit) + "}\n"
+	}
+	s, err := core.ParseSpec([]byte(grants))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.apply(t.Context(), s, 0, "ann", 0); err != nil {
+		t.Fatal(err)
+	}
+	store := &slowDays{Store: i.store}
+	i.store, i.days.shared = store, 20*time.Millisecond
+	for n := range int32(2) {
+		time.Sleep(2 * i.days.shared)
+		limited := 0
+		for _, g := range i.view(t).Integrations[1].Grants {
+			if g.Daily != nil {
+				limited++
+			}
+		}
+		if got := store.readings.Load(); limited != 3 || got != 2*(n+1) {
+			t.Errorf("request %d: %d readings for %d grants", n+1, got, limited)
 		}
 	}
 }

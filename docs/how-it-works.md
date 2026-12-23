@@ -120,7 +120,7 @@ management:
 - An application can only be a `viewer`. The API records who made a change, and a token names a program and not a person.
 - A viewer reads the spec, the suspensions and the values that `by` and `once` keep as well. Everything that runs under the role can ask for the token, so give the role to nothing that must not read them.
 - With `identity` set, a connection without a certificate gets as far as the check of its token. Without it the TLS handshake refuses it.
-- Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look. A reading of a day takes as many reads from the table as the day has operations, at most one reading at a time and one in 5 seconds for each instance and day.
+- Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look. A reading of a day takes as many reads from the table as the day has operations, at most one reading at a time and one in 5 seconds for each instance and day. One answer reads each day once, so with a slow table or many operations it takes the time of two such readings, and its numbers can be as old as that.
 
 ## Several instances
 

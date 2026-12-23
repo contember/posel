@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -820,7 +821,8 @@ func TestLargeReportKeepsTheSignOfLife(t *testing.T) {
 	silent(t, s)
 	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer stop()
-	s.beats(ctx, 10*time.Millisecond)
+	s.signs(ctx, 10*time.Millisecond)
+	s.beating.Wait()
 	if lives, _, err := s.lives(t.Context(), s.instance); err != nil || !lives {
 		t.Errorf("it looks gone: %v", err)
 	}
@@ -832,8 +834,37 @@ func TestLargeReportKeepsTheSignOfLife(t *testing.T) {
 	s.Share(func() Report { return Report{} })
 	ctx, stop = context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer stop()
-	s.beats(ctx, 10*time.Millisecond)
+	s.signs(ctx, 10*time.Millisecond)
+	s.beating.Wait()
 	if strings.Count(logs.String(), "that it lives") != 1 {
 		t.Errorf("without the table: %s", logs)
+	}
+}
+
+// The table answers one of the two and not the other. The sign of life keeps its beat.
+func TestReportThatHangs(t *testing.T) {
+	a := testTable(t)
+	var lives, reports atomic.Int32
+	hang := make(chan struct{})
+	b := openBehind(t, a, func(action, body string) {
+		switch {
+		case action != "PutItem":
+		case strings.Contains(body, `"`+pkReport+`"`):
+			reports.Add(1)
+			<-hang
+		case strings.Contains(body, `"`+pkInstance+`"`):
+			lives.Add(1)
+		}
+	})
+	defer close(hang)
+	_ = b.Close()
+	b.Share(func() Report { return Report{} })
+	lives.Store(0)
+	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer stop()
+	b.signs(ctx, 10*time.Millisecond)
+	b.beating.Wait()
+	if lives.Load() < 5 || reports.Load() != 1 {
+		t.Errorf("%d signs of life beside %d reports", lives.Load(), reports.Load())
 	}
 }

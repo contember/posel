@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,7 +42,7 @@ type Dynamo struct {
 	report   atomic.Pointer[func() Report]
 	log      *slog.Logger
 	stop     context.CancelFunc
-	stopped  chan struct{}
+	beating  sync.WaitGroup
 }
 
 // An instance writes that it lives every beat. After the silence the others take it for gone.
@@ -58,7 +59,7 @@ func OpenDynamo(ctx context.Context, c DynamoDB, log *slog.Logger) (*Dynamo, err
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	s := &Dynamo{instance: cryptorand.Text(), log: log, stopped: make(chan struct{}), table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+	s := &Dynamo{instance: cryptorand.Text(), log: log, table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
 		}
@@ -71,39 +72,33 @@ func OpenDynamo(ctx context.Context, c DynamoDB, log *slog.Logger) (*Dynamo, err
 	}
 	living, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
-	go func() {
-		defer close(s.stopped)
-		s.beats(living, beat)
-	}()
+	s.signs(living, beat)
 	return s, nil
 }
 
-func (s *Dynamo) beats(ctx context.Context, every time.Duration) {
-	// The report is a record of its own: one that is too large must not make a living instance look gone.
-	signs := []struct {
-		write   func(context.Context) error
-		failure string
-		failing bool
-	}{
-		{write: s.live, failure: "this instance cannot write that it lives; after 30 seconds the others take it for gone"},
-		{write: s.tell, failure: "this instance cannot tell the others about its calls"},
-	}
-	for {
+// signs begins to write that the instance lives, and what it tells the others. They are two records and do not wait for
+// each other: a report that is too large or hangs must not make a living instance look gone.
+func (s *Dynamo) signs(ctx context.Context, every time.Duration) {
+	s.beating.Go(func() {
+		s.repeat(ctx, every, s.live, "this instance cannot write that it lives; after 30 seconds the others take it for gone")
+	})
+	s.beating.Go(func() { s.repeat(ctx, every, s.tell, "this instance cannot tell the others about its calls") })
+}
+
+func (s *Dynamo) repeat(ctx context.Context, every time.Duration, write func(context.Context) error, failure string) {
+	for failing := false; ; {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(every):
 		}
-		for i := range signs {
-			sign := &signs[i]
-			limited, cancel := context.WithTimeout(ctx, beat)
-			err := sign.write(limited)
-			cancel()
-			if err != nil && !sign.failing && ctx.Err() == nil {
-				s.log.Error(sign.failure, "error", err)
-			}
-			sign.failing = err != nil
+		limited, cancel := context.WithTimeout(ctx, beat)
+		err := write(limited)
+		cancel()
+		if err != nil && !failing && ctx.Err() == nil {
+			s.log.Error(failure, "error", err)
 		}
+		failing = err != nil
 	}
 }
 
@@ -807,7 +802,7 @@ func (s *Dynamo) Limits(ctx context.Context, day string) (*Limits, error) {
 
 func (s *Dynamo) Close() error {
 	s.stop()
-	<-s.stopped
+	s.beating.Wait()
 	return nil
 }
 
