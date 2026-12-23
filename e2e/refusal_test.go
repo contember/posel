@@ -28,8 +28,8 @@ func (p *posel) logged(t *testing.T, id string) (out loggedCall) {
 	return out
 }
 
-// Grants that share an address are told apart by the body. A refused call has none, so its line must not name one that
-// had nothing to do with it, whatever the order of the names.
+// Grants that share an address are told apart by the body. A call refused by its body has none, so its line must not name
+// one that had nothing to do with it, whatever the order of the names.
 func TestLogOfRefusedOperation(t *testing.T) {
 	w := newWorld(t)
 	v, _ := w.gateway()

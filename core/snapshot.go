@@ -161,7 +161,7 @@ type Verdict struct {
 	Grant  string `json:"grant,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
-	// RefusedBy are all grants of the request's operation when each refused its fields. Grant and Detail are of the last.
+	// RefusedBy are all candidates of the request's operation when each refused its fields. Grant and Detail are of the last.
 	RefusedBy []string `json:"refusedBy,omitempty"`
 }
 
