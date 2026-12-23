@@ -64,6 +64,16 @@ type explained struct {
 	core.Verdict
 }
 
+// changesSpec guards the routes that a spec from a file closes.
+func changesSpec(run func(c *Controller, r *http.Request, by string) (any, error)) func(c *Controller, r *http.Request, by string) (any, error) {
+	return func(c *Controller, r *http.Request, by string) (any, error) {
+		if c.fixed {
+			return nil, &problem{http.StatusConflict, "this instance takes its spec from a file named in the bootstrap"}
+		}
+		return run(c, r, by)
+	}
+}
+
 type route struct {
 	role string
 	run  func(c *Controller, r *http.Request, by string) (any, error)
@@ -100,6 +110,9 @@ var routes = map[string]route{
 		}
 		if q.Reason == "" || q.Attempt == "" {
 			return nil, &problem{http.StatusBadRequest, "attempt and reason are required"}
+		}
+		if len(q.Reason) > maxReason {
+			return nil, errLongReason
 		}
 		return map[string]bool{"released": true}, c.release(r.Context(), r.PathValue("id"), q.Attempt, by, q.Reason)
 	}},
@@ -145,7 +158,7 @@ var routes = map[string]route{
 		}
 		return out, nil
 	}},
-	"POST /v1/apply": {Deployer, func(c *Controller, r *http.Request, by string) (any, error) {
+	"POST /v1/apply": {Deployer, changesSpec(func(c *Controller, r *http.Request, by string) (any, error) {
 		var q applyRequest
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
@@ -158,8 +171,8 @@ var routes = map[string]route{
 			return nil, c.reject(r.Context(), state.AuditRecord{Actor: by, Action: "apply", Revision: *q.IfRevision, Result: "invalid"}, http.StatusUnprocessableEntity, err.Error())
 		}
 		return c.apply(r.Context(), spec, *q.IfRevision, by, 0)
-	}},
-	"POST /v1/rollback": {Deployer, func(c *Controller, r *http.Request, by string) (any, error) {
+	})},
+	"POST /v1/rollback": {Deployer, changesSpec(func(c *Controller, r *http.Request, by string) (any, error) {
 		var q rollbackRequest
 		if err := readJSON(r, &q); err != nil {
 			return nil, err
@@ -182,7 +195,7 @@ var routes = map[string]route{
 			return nil, c.reject(r.Context(), rejected, http.StatusUnprocessableEntity, err.Error())
 		}
 		return c.apply(r.Context(), spec, *q.IfRevision, by, q.To)
-	}},
+	})},
 	"POST /v1/suspensions": {Operator, func(c *Controller, r *http.Request, by string) (any, error) {
 		var q suspendRequest
 		if err := readJSON(r, &q); err != nil {
@@ -293,6 +306,9 @@ func (c *Controller) Handler() http.Handler {
 			switch {
 			case errors.As(err, &p):
 				reply(w, p.status, map[string]string{"error": p.text})
+			case errors.Is(err, context.DeadlineExceeded):
+				c.log.Error("management request failed", "route", pattern, "error", err)
+				reply(w, http.StatusGatewayTimeout, map[string]string{"error": "the state did not answer in time; look whether the change was made"})
 			case err != nil:
 				c.log.Error("management request failed", "route", pattern, "error", err)
 				reply(w, http.StatusInternalServerError, map[string]string{"error": "internal"})

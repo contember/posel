@@ -70,6 +70,9 @@ func TestReservation(t *testing.T) {
 			t.Errorf("amount %q was reserved", amount)
 		}
 	}
+	if _, f := decision("A", strings.Repeat("1", maxAbout), "5").reservation(grant, now, time.Minute); f == nil || f.Result != Refused || f.Reason != "operation-too-large" {
+		t.Errorf("an operation that may not fit when it is settled: %v", f)
+	}
 }
 
 // scripted is a store that fails or remembers an earlier attempt, as the test wants.

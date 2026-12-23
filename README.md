@@ -26,7 +26,12 @@ go vet ./...
 go test ./... -race
 ```
 
-The end-to-end tests build the binary and run it against mocks on localhost. They call no external service.
+The end-to-end tests build the binary and run it against mocks on localhost. They call no external service. The tests of the shared state need a local DynamoDB and are skipped without one:
+
+```bash
+docker run -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local
+POSEL_TEST_DYNAMODB=http://127.0.0.1:8000 go test ./...
+```
 
 Dependencies are updated by hand: Go and its modules in `go.mod`, the actions and `govulncheck` in `.github/workflows/`. CI looks for known vulnerabilities on every pull request and once a week.
 

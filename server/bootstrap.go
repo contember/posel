@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/contember/posel/core"
+	"github.com/contember/posel/state"
 )
 
 // Bootstrap is the operator's file, read once at the start. What changes at run time is in the spec.
@@ -44,10 +45,33 @@ type KeyPair struct {
 type Management struct {
 	Listen string        `json:"listen"`
 	TLS    ManagementTLS `json:"tls"`
-	// State is the file with revisions, suspensions and the audit.
-	State string `json:"state"`
+	State  State         `json:"state"`
+	// Spec is a file with the spec, applied at the start. The management API then does not change it.
+	Spec string `json:"spec,omitempty"`
 	// Roles maps the URI SAN of a client certificate to what its holder may do.
 	Roles map[string][]string `json:"roles"`
+}
+
+// State says where revisions, suspensions, the audit and the day's totals are.
+type State struct {
+	// File is for a single instance.
+	File string `json:"file,omitempty"`
+	// DynamoDB is shared by several. Each reads the others' changes every Refresh, 5 seconds when absent.
+	DynamoDB *state.DynamoDB `json:"dynamodb,omitempty"`
+	Refresh  core.Duration   `json:"refresh,omitempty"`
+}
+
+func (s *State) check() error {
+	d := s.DynamoDB
+	switch {
+	case (s.File == "") == (d == nil):
+		return errors.New("name either file or dynamodb")
+	case d != nil && (d.Table == "" || d.Region == ""):
+		return errors.New("dynamodb: table and region are required")
+	case s.Refresh < 0 || d == nil && s.Refresh != 0:
+		return errors.New("refresh is for dynamodb and is not negative")
+	}
+	return nil
 }
 
 type ManagementTLS struct {
@@ -81,10 +105,15 @@ func (b *Bootstrap) check() error {
 	}
 	m := b.Management
 	if (b.Spec == "") == (m == nil) {
-		return errors.New("name either spec or management: a managed instance takes its spec from the management API")
+		return errors.New("name either spec or management; the spec of a managed instance belongs under management")
 	}
-	if m != nil && (m.Listen == "" || m.TLS.Certificate == "" || m.TLS.Key == "" || m.TLS.ClientCA == "" || m.State == "") {
-		return errors.New("management: listen, tls.certificate, tls.key, tls.clientCa and state are required")
+	if m != nil && (m.Listen == "" || m.TLS.Certificate == "" || m.TLS.Key == "" || m.TLS.ClientCA == "") {
+		return errors.New("management: listen, tls.certificate, tls.key and tls.clientCa are required")
+	}
+	if m != nil {
+		if err := m.State.check(); err != nil {
+			return fmt.Errorf("management: state: %w", err)
+		}
 	}
 	return nil
 }

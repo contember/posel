@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -21,6 +22,8 @@ const (
 	defaultGrace = 20 * time.Second
 	// lastWords is for telling callers the outcome of the calls that did not finish in time.
 	lastWords = 2 * time.Second
+	// defaultFollow is how often an instance looks for the changes of others.
+	defaultFollow = 5 * time.Second
 )
 
 func newApp(b *Bootstrap, ledger core.Ledger, logs io.Writer) (*core.App, *slog.Logger, error) {
@@ -44,6 +47,13 @@ func readSpec(path string) (*core.Spec, error) {
 	return spec, nil
 }
 
+func openState(ctx context.Context, s State) (state.Store, error) {
+	if s.DynamoDB != nil {
+		return state.OpenDynamo(ctx, *s.DynamoDB)
+	}
+	return state.OpenFile(s.File)
+}
+
 // Check says whether an instance would start with these settings. It reads no secret and opens no port.
 func Check(b *Bootstrap, logs io.Writer) error {
 	app, _, err := newApp(b, nil, logs)
@@ -60,10 +70,14 @@ func Check(b *Bootstrap, logs io.Writer) error {
 			return fmt.Errorf("tls: %w", err)
 		}
 	}
-	if b.Spec == "" {
+	path := b.Spec
+	if b.Management != nil {
+		path = b.Management.Spec
+	}
+	if path == "" {
 		return nil
 	}
-	spec, err := readSpec(b.Spec)
+	spec, err := readSpec(path)
 	if err != nil {
 		return err
 	}
@@ -76,12 +90,12 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 	var store state.Store
 	var ledger core.Ledger
 	if b.Management != nil {
-		file, failed := state.OpenFile(b.Management.State)
-		if failed != nil {
+		var failed error
+		if store, failed = openState(ctx, b.Management.State); failed != nil {
 			return failed
 		}
-		defer func() { err = errors.Join(err, file.Close()) }()
-		store, ledger = file, file
+		defer func() { err = errors.Join(err, store.Close()) }()
+		ledger = store
 	}
 	app, logger, err := newApp(b, ledger, logs)
 	if err != nil {
@@ -99,6 +113,25 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 		// Before any port is open, so no call can slip past a stored suspension.
 		if err := controller.Restore(ctx); err != nil {
 			return err
+		}
+		if m.Spec != "" {
+			spec, err := readSpec(m.Spec)
+			if err != nil {
+				return err
+			}
+			if err := controller.Fix(ctx, spec); err != nil {
+				return fmt.Errorf("%s: %w", m.Spec, err)
+			}
+		}
+		if m.State.DynamoDB != nil {
+			// Until the last call has ended: a stop at another instance holds for it too.
+			following, stop := context.WithCancel(context.WithoutCancel(ctx))
+			followed := make(chan struct{})
+			go func() {
+				defer close(followed)
+				controller.Follow(following, cmp.Or(time.Duration(m.State.Refresh), defaultFollow))
+			}()
+			defer func() { stop(); <-followed }()
 		}
 		management, err = listen(ctx, app, m.Listen, m.TLS.KeyPair, m.TLS.ClientCA, controller.Handler(), logger, b.CallerTimeout)
 		if err != nil {

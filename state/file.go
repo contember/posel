@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -66,8 +65,6 @@ func readNumber(b []byte) (int64, error) {
 	}
 	return int64(binary.BigEndian.Uint64(b)), nil
 }
-
-var errDamaged = errors.New("the state is damaged")
 
 // checkTotals compares each total with the reservations it is made of.
 func checkTotals(tx *bbolt.Tx) error {
@@ -137,8 +134,11 @@ func revision(tx *bbolt.Tx, n int) (*Revision, error) {
 func (s *File) Active(context.Context) (r *Revision, err error) {
 	err = s.db.View(func(tx *bbolt.Tx) (err error) {
 		active, err := readNumber(tx.Bucket(bMeta).Get(kActive))
-		if err == nil {
-			r, err = revision(tx, int(active))
+		if err != nil || active == 0 {
+			return err
+		}
+		if r, err = revision(tx, int(active)); err == nil && r == nil {
+			err = fmt.Errorf("%w: there is no revision %d", errDamaged, active)
 		}
 		return err
 	})
@@ -153,24 +153,27 @@ func (s *File) Revision(_ context.Context, n int) (r *Revision, err error) {
 	return r, err
 }
 
-func (s *File) Put(_ context.Context, spec *core.Spec, changed []core.Suspension, expected int, by string, rollbackOf int) (*Revision, error) {
-	r := &Revision{ID: expected + 1, Hash: spec.Hash(), By: by, At: time.Now().UTC(), RollbackOf: rollbackOf}
+func (s *File) Put(_ context.Context, c Change) (*Revision, error) {
+	r := c.revision()
 	return r, s.db.Update(func(tx *bbolt.Tx) error {
-		if active, err := readNumber(tx.Bucket(bMeta).Get(kActive)); err != nil || active != int64(expected) {
+		if active, err := readNumber(tx.Bucket(bMeta).Get(kActive)); err != nil || active != int64(c.Expected) {
 			return cmp.Or(err, ErrConflict)
+		}
+		if version, err := readNumber(tx.Bucket(bMeta).Get(kSuspensions)); err != nil || version != c.Version {
+			return cmp.Or(err, core.ErrSuspensionsChanged)
 		}
 		if err := putJSON(tx.Bucket(bRevisions), number(r.ID), r); err != nil {
 			return err
 		}
-		if err := tx.Bucket(bSpecs).Put(number(r.ID), spec.Canonical()); err != nil {
+		if err := tx.Bucket(bSpecs).Put(number(r.ID), c.Spec.Canonical()); err != nil {
 			return err
 		}
 		if err := tx.Bucket(bMeta).Put(kActive, number(r.ID)); err != nil {
 			return err
 		}
-		if len(changed) > 0 {
+		if len(c.Suspensions) > 0 {
 			err := changeSuspensions(tx, func(b *bbolt.Bucket) error {
-				for _, x := range changed {
+				for _, x := range c.Suspensions {
 					if err := putJSON(b, []byte(x.ID), x); err != nil {
 						return err
 					}
@@ -181,7 +184,7 @@ func (s *File) Put(_ context.Context, spec *core.Spec, changed []core.Suspension
 				return err
 			}
 		}
-		return audit(tx, AuditRecord{Actor: by, Action: ActionOf(rollbackOf), Revision: r.ID, Result: "ok"})
+		return audit(tx, c.audit())
 	})
 }
 
@@ -215,21 +218,12 @@ func (s *File) AuditLog(_ context.Context, p Page) ([]AuditRecord, error) {
 	return page[AuditRecord](s, bAudit, p)
 }
 
-// eachSuspension refuses a stop it does not understand. A stop that is listed and stops nothing would be worse than an
-// instance that does not start.
 func eachSuspension(b *bbolt.Bucket, use func(core.Suspension)) error {
 	return b.ForEach(func(_, raw []byte) error {
 		var x core.Suspension
 		err := core.DecodeJSON(raw, &x)
-		switch {
-		case err != nil:
-		case !slices.Contains(core.Kinds, x.Kind):
-			err = fmt.Errorf("its kind is %q", x.Kind)
-		case len(x.Forms) == 0 || x.Forms[0].Name == "":
-			err = errors.New("it names nothing")
-		}
-		if err != nil {
-			return fmt.Errorf("a stored suspension cannot be read: %w", err)
+		if err := understood(err, x); err != nil {
+			return err
 		}
 		use(x)
 		return nil
@@ -279,9 +273,14 @@ func (s *File) changeSuspensions(r AuditRecord, change func(*bbolt.Bucket) error
 	})
 }
 
-func (s *File) Suspend(_ context.Context, x core.Suspension) error {
+func (s *File) Suspend(_ context.Context, x core.Suspension, revision int) error {
 	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason}
-	return s.changeSuspensions(r, func(b *bbolt.Bucket) error { return putJSON(b, []byte(x.ID), x) })
+	return s.changeSuspensions(r, func(b *bbolt.Bucket) error {
+		if active, err := readNumber(b.Tx().Bucket(bMeta).Get(kActive)); err != nil || active != int64(revision) {
+			return cmp.Or(err, ErrConflict)
+		}
+		return putJSON(b, []byte(x.ID), x)
+	})
 }
 
 func (s *File) Resume(_ context.Context, id, by string) error {
@@ -301,7 +300,13 @@ func reservation(tx *bbolt.Tx, id string) (*Reservation, error) {
 		return nil, nil
 	}
 	r := &Reservation{}
-	return r, json.Unmarshal(raw, r)
+	if err := json.Unmarshal(raw, r); err != nil {
+		return nil, fmt.Errorf("%w: reservation %s: %w", errDamaged, id, err)
+	}
+	if !r.sound(id) {
+		return nil, fmt.Errorf("%w: reservation %s", errDamaged, id)
+	}
+	return r, nil
 }
 
 func (s *File) Reserve(_ context.Context, r core.Reservation, limit, suspensions int64) error {
@@ -352,6 +357,9 @@ func free(tx *bbolt.Tx, r *Reservation) error {
 func (s *File) Settle(_ context.Context, id, attempt string, o core.Outcome) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		r, err := reservation(tx, id)
+		if errors.Is(err, errDamaged) && o == core.NotDone {
+			return nil // it is not repaired by coming back
+		}
 		if err != nil || r == nil || !r.Held || r.Attempt != attempt {
 			return err
 		}

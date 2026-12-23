@@ -35,6 +35,13 @@ type Controller struct {
 
 	// changes makes check, store and activation of one change a single step.
 	changes sync.Mutex
+	// broken is the last revision that did not run here.
+	broken int
+	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
+	// outage of the store is logged again.
+	patience, remind time.Duration
+	// fixed means that the spec comes from a file, so the API does not change it.
+	fixed bool
 }
 
 // NewController takes the roles as a map from the URI SAN of a client certificate to what its holder may do.
@@ -46,38 +53,122 @@ func NewController(app *core.App, store state.Store, roles map[string][]string, 
 			}
 		}
 	}
-	return &Controller{app: app, store: store, roles: roles, log: log}, nil
+	return &Controller{app: app, store: store, roles: roles, log: log, patience: 10 * time.Second, remind: time.Minute}, nil
 }
 
 // Restore takes over the stored state. Suspensions come first and do not depend on the spec, so they hold even when
 // this binary cannot run the stored revision.
 func (c *Controller) Restore(ctx context.Context) error {
-	c.changes.Lock()
-	defer c.changes.Unlock()
-	if err := c.publish(ctx); err != nil {
+	if err := c.sync(ctx); err != nil {
 		return err
 	}
-	active, spec, err := c.current(ctx)
-	if err == nil && active == 0 {
+	if running, _ := c.app.Active(); running == 0 && c.broken == 0 {
 		c.log.Warn("the state holds no revision, so no traffic is accepted; if this is not the first start, its totals, sent operations and suspensions are lost too")
-		return nil
-	}
-	if err != nil && !errors.Is(err, errUnreadable) {
-		return err
-	}
-	var next *core.Snapshot
-	if err == nil {
-		next, err = c.app.Prepare(spec)
-	}
-	if err == nil {
-		c.app.Publish(next, active)
-	} else {
-		c.log.Error("the stored revision does not run here; no traffic is accepted", "revision", active, "error", err)
 	}
 	return nil
 }
 
-// publish brings the stored suspensions into force and waits for the calls they cut.
+// sync brings into force what the store has and this instance does not.
+func (c *Controller) sync(ctx context.Context) error {
+	// The stops come first: nothing that is slow or broken about the revision may hold them up.
+	if err := c.publish(ctx); err != nil {
+		return err
+	}
+	active, spec, unreadable := c.current(ctx)
+	if unreadable != nil && !errors.Is(unreadable, errUnreadable) {
+		return unreadable
+	}
+	if running, _ := c.app.Active(); active == running || active == c.broken {
+		return nil
+	}
+	// Again, as only the stops read after a revision know its names, whoever stored it.
+	if err := c.publish(ctx); err != nil {
+		return err
+	}
+	err := unreadable
+	if err == nil {
+		var next *core.Snapshot
+		if next, err = c.app.Prepare(spec); err == nil {
+			c.app.Publish(next, active)
+			return nil
+		}
+	}
+	// Another instance, maybe a newer binary, stored what this one cannot run. Until it is replaced it goes on with the
+	// last revision it could: to stop all calls would make every such upgrade an outage. A fresh start has none.
+	c.broken = active
+	running, _ := c.app.Active()
+	c.log.Error("the stored revision does not run here", "revision", active, "running", running, "error", err)
+	return nil
+}
+
+// Follow keeps this instance in step with what others store, until the context ends. While the store does not answer,
+// the last known rules and stops hold: nobody can store newer ones either.
+func (c *Controller) Follow(ctx context.Context, every time.Duration) {
+	ticks := time.NewTicker(every)
+	defer ticks.Stop()
+	// good is when the state was last read, told when its absence was last logged.
+	good, told := time.Now(), time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks.C:
+		}
+		err := c.follow(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case err == nil && !told.IsZero():
+			c.log.Info("the state can be read again", "after", time.Since(good).Round(time.Second).String())
+			fallthrough
+		case err == nil:
+			good, told = time.Now(), time.Time{}
+		case time.Since(told) >= c.remind:
+			c.log.Error("the state cannot be read; the last known one holds", "age", time.Since(good).Round(time.Second).String(), "error", err)
+			told = time.Now()
+		}
+	}
+}
+
+func (c *Controller) follow(ctx context.Context) error {
+	c.changes.Lock()
+	defer c.changes.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, c.patience)
+	defer cancel()
+	return c.sync(ctx)
+}
+
+// begin makes a change the only one. Its time runs while it waits, so many that hang end together.
+func (c *Controller) begin(ctx context.Context) (_ context.Context, end func()) {
+	ctx, cancel := context.WithTimeout(ctx, c.patience)
+	c.changes.Lock()
+	return ctx, func() { c.changes.Unlock(); cancel() }
+}
+
+// Fix applies the spec of the operator's file unless it is the active one, and closes the other ways to change it.
+func (c *Controller) Fix(ctx context.Context, spec *core.Spec) error {
+	c.fixed = true
+	for {
+		r, err := c.store.Active(ctx)
+		if err != nil {
+			return err
+		}
+		expected := 0
+		if r != nil {
+			expected = r.ID
+		}
+		_, err = c.apply(ctx, spec, expected, "bootstrap", 0)
+		var p *problem
+		if errors.As(err, &p) && p.status == http.StatusConflict && ctx.Err() == nil {
+			continue // another instance starts with the same file
+		}
+		return err
+	}
+}
+
+// publish brings the stored suspensions into force and waits for the calls they cut. It takes them whatever their version
+// is: a restored state counts up again to numbers that this instance has seen with another content.
 func (c *Controller) publish(ctx context.Context) error {
 	list, version, err := c.store.Suspensions(ctx)
 	if err != nil {
@@ -172,8 +263,8 @@ func (c *Controller) changesTo(ctx context.Context, next *core.Spec) (revision i
 }
 
 func (c *Controller) apply(ctx context.Context, document *core.Spec, expected int, by string, rollbackOf int) (*applied, error) {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	ctx, end := c.begin(ctx)
+	defer end()
 	record := state.AuditRecord{Actor: by, Action: state.ActionOf(rollbackOf), Revision: expected}
 	reject := func(result string, status int, text string) error {
 		record.Result = result
@@ -205,38 +296,64 @@ func (c *Controller) apply(ctx context.Context, document *core.Spec, expected in
 			next.Close()
 			return nil, err
 		}
-		c.app.Publish(next, active)
+		if err := c.start(ctx, next, active); err != nil {
+			return nil, err
+		}
 		return &applied{Revision: active, Unchanged: true, Changes: append(changes, fmt.Sprintf("  revision %d runs now", active))}, nil
 	}
-	suspensions, _, err := c.store.Suspensions(ctx)
+	r, err := c.put(ctx, current, state.Change{Spec: spec, Expected: expected, By: by, RollbackOf: rollbackOf})
 	if err != nil {
 		next.Close()
-		return nil, err
-	}
-	var changed []core.Suspension
-	for _, x := range suspensions {
-		had := len(x.Forms)
-		// The one that is being replaced too: a stop made while it could not be read knows only a name.
-		if current != nil {
-			x.Follow(current)
+		if errors.Is(err, state.ErrConflict) {
+			return nil, reject("conflict", http.StatusConflict, fmt.Sprintf("another instance has just replaced revision %d", expected))
 		}
-		if x.Follow(spec); len(x.Forms) > had {
-			changed = append(changed, x)
-		}
-	}
-	r, err := c.store.Put(ctx, spec, changed, expected, by, rollbackOf)
-	if err != nil {
-		next.Close()
 		return nil, err
 	}
-	// The stops know the new names before the first call can use them.
-	if err := c.publish(ctx); err != nil {
-		next.Close()
+	if err := c.start(ctx, next, r.ID); err != nil {
 		return nil, err
 	}
-	c.app.Publish(next, r.ID)
 	return &applied{Revision: r.ID, Changes: changes}, nil
 }
+
+// start runs a stored revision. The stops know its names before the first call can use them.
+func (c *Controller) start(ctx context.Context, next *core.Snapshot, revision int) error {
+	if err := c.publish(ctx); err != nil {
+		next.Close()
+		return err
+	}
+	c.app.Publish(next, revision)
+	return nil
+}
+
+// put stores the change with the stops that follow it, anew when another instance has changed the stops meanwhile.
+func (c *Controller) put(ctx context.Context, current *core.Spec, change state.Change) (*state.Revision, error) {
+	for {
+		list, version, err := c.store.Suspensions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		change.Version, change.Suspensions = version, nil
+		for _, x := range list {
+			had := len(x.Forms)
+			// The one that is being replaced too: a stop made while it could not be read knows only a name.
+			if current != nil {
+				x.Follow(current)
+			}
+			if x.Follow(change.Spec); len(x.Forms) > had {
+				change.Suspensions = append(change.Suspensions, x)
+			}
+		}
+		r, err := c.store.Put(ctx, change)
+		if !errors.Is(err, core.ErrSuspensionsChanged) || ctx.Err() != nil {
+			return r, err
+		}
+	}
+}
+
+// maxReason keeps what a person writes small beside the record it goes into.
+const maxReason = 1000
+
+var errLongReason = &problem{http.StatusBadRequest, fmt.Sprintf("reason may have %d bytes", maxReason)}
 
 type suspendRequest struct {
 	Kind    string        `json:"kind"`
@@ -254,27 +371,52 @@ func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (
 	if q.Reason == "" || !slices.Contains(core.Kinds, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	if len(q.Reason) > maxReason {
+		return nil, errLongReason
+	}
+	ctx, end := c.begin(ctx)
+	defer end()
 	x := &suspended{Suspension: core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}}
 	if q.Expires > 0 {
 		t := x.At.Add(time.Duration(q.Expires))
 		x.Expires = &t
 	}
-	if _, spec, err := c.current(ctx); err != nil {
+	if err := c.storeStop(ctx, x); err != nil {
+		return nil, err
+	}
+	return x, c.publish(ctx)
+}
+
+// storeStop does it anew when another instance has replaced the revision whose names the stop had learned.
+func (c *Controller) storeStop(ctx context.Context, x *suspended) error {
+	for {
+		revision, err := c.learn(ctx, x)
+		if err != nil {
+			return err
+		}
+		if err = c.store.Suspend(ctx, x.Suspension, revision); !errors.Is(err, state.ErrConflict) || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+// learn gives the stop every name and shape its target has in the stored spec.
+func (c *Controller) learn(ctx context.Context, x *suspended) (int, error) {
+	revision, spec, err := c.current(ctx)
+	switch {
+	case errors.Is(err, errUnreadable):
 		// A stop must work even when the stored spec cannot be read.
 		c.log.Error("suspending without the spec", "error", err)
 		x.Follow(&core.Spec{})
 		x.Warning = "the stored spec cannot be read, so this stops the name alone: a repaired spec with another name escapes it"
-	} else if !x.Follow(spec) && !c.followRunning(x, spec) {
+	case err != nil:
+		return 0, err
+	case !x.Follow(spec) && !c.followRunning(x, spec):
 		// In an incident a mistyped name must not look like a stop.
-		return nil, c.reject(ctx, state.AuditRecord{Actor: by, Action: "suspend", Target: q.Kind + "/" + q.Target, Result: "unknown", Reason: q.Reason},
-			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", q.Kind, q.Target))
+		return 0, c.reject(ctx, state.AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target, Result: "unknown", Reason: x.Reason},
+			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", x.Kind, x.Target))
 	}
-	if err := c.store.Suspend(ctx, x.Suspension); err != nil {
-		return nil, err
-	}
-	return x, c.publish(ctx)
+	return revision, nil
 }
 
 // followRunning is for a target that has left the spec and still has calls in progress.
@@ -286,8 +428,8 @@ func (c *Controller) followRunning(x *suspended, spec *core.Spec) bool {
 }
 
 func (c *Controller) resume(ctx context.Context, id, by string) error {
-	c.changes.Lock()
-	defer c.changes.Unlock()
+	ctx, end := c.begin(ctx)
+	defer end()
 	if err := c.store.Resume(ctx, id, by); errors.Is(err, state.ErrNotFound) {
 		return &problem{http.StatusNotFound, "no such suspension"}
 	} else if err != nil {

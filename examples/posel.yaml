@@ -15,7 +15,8 @@ network:
 management:
   listen: 127.0.0.1:8444
   tls: {certificate: "file://server#certificate", key: "file://server#key", clientCa: "file://admins"}
-  state: /var/lib/posel/state.db
+  # A file is for one instance. Several share `dynamodb: {table: posel, region: eu-central-1}`.
+  state: {file: /var/lib/posel/state.db}
   roles:
     spiffe://example.org/people/alice: [viewer, operator, deployer]
     spiffe://example.org/people/bob: [viewer, auditor]

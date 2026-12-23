@@ -358,6 +358,7 @@ type options struct {
 	addr       string // reused after a restart
 	manage     string
 	management string // YAML under `management:`
+	state      string // of a managed instance, a file when empty
 	spec       string
 	secrets    string
 	providers  string // further ones beside `file`
