@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -172,6 +173,49 @@ func TestDamagedOperationStopsNoOther(t *testing.T) {
 	if status := p.ok("viewer", "status"); !strings.Contains(status, `"unwrittenOutcomes": 0`) {
 		t.Errorf("%s", status)
 	}
+}
+
+// An instance that cannot serve ends before it stores its spec, or the others would follow it.
+func TestInstanceThatCannotServeStoresNoSpec(t *testing.T) {
+	w := newWorld(t)
+	w.shop()
+	taken := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer taken.Close()
+	w.secret("broken", "no certificate")
+	first := w.controller(options{spec: w.shopSpec(10, "")})
+	first.stop()
+	bad := "'file://broken'"
+	for name, c := range map[string]struct {
+		o                    options
+		from, to, wantReason string
+	}{
+		"the port for calls":        {options{addr: taken.Addr().String()}, "", "", "address already in use"},
+		"the port for management":   {options{addr: freeAddress(), manage: taken.Addr().String()}, "", "", "management"},
+		"the port for health":       {options{addr: freeAddress(), extra: "health: " + taken.Addr().String() + "\n"}, "", "", "health"},
+		"the certificate for calls": {options{addr: freeAddress()}, "\ntls: {certificate: 'file://posel#certificate'", "\ntls: {certificate: " + bad, "tls"},
+		"management's certificate":  {options{addr: freeAddress()}, "  tls: {certificate: 'file://posel#certificate'", "  tls: {certificate: " + bad, "management: tls"},
+	} {
+		c.o.name, c.o.spec = "second", w.shopSpec(99, "")
+		w.managed(&c.o)
+		config := w.bootstrap(&c.o)
+		text := string(must(os.ReadFile(config)))
+		if !strings.Contains(text, c.from) {
+			t.Fatalf("%s: nothing to change in\n%s", name, text)
+		}
+		w.file("second.yaml", strings.Replace(text, c.from, c.to, 1))
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		out, err := exec.CommandContext(ctx, program, "run", "--config", config).CombinedOutput()
+		cancel()
+		if err == nil || !strings.Contains(string(out), c.wantReason) {
+			t.Errorf("%s: %v %s", name, err, out)
+		}
+	}
+	// Without a file an instance runs what is stored.
+	p := w.controller(options{})
+	if list := p.ok("viewer", "revisions"); strings.Count(list, `"hash"`) != 1 {
+		t.Errorf("an instance that did not serve stored its spec:\n%s", list)
+	}
+	p.post(shopHost, "/refunds", `{"amount":50}`).refused(t, "field-refused")
 }
 
 // A spec from a file is applied at the start, once for the same content, and the API does not change it.
