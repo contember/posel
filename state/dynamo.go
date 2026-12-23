@@ -589,10 +589,14 @@ var errCancelled = errors.New("the attempt was cancelled")
 // cancel keeps a reservation of the attempt that is still on its way from ever taking anything. A request to the table
 // is refused some minutes after it was signed, so a day is more than enough.
 func (s *Dynamo) cancel(ctx context.Context, attempt string) error {
+	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: cancelled(attempt)})
+	return err
+}
+
+func cancelled(attempt string) item {
 	i := key(pkCancelled, attempt)
 	i["expires"] = whole(time.Now().Add(24 * time.Hour).Unix())
-	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
-	return err
+	return i
 }
 
 // reservation is nil when there is none. Stored is its record as the table has it, for the condition of a change.
@@ -602,7 +606,7 @@ func (s *Dynamo) reservation(ctx context.Context, id string) (r *Reservation, st
 		return nil, "", err
 	}
 	if r, err = read[Reservation](i); err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: reservation %s: %w", errDamaged, id, err)
 	}
 	if !r.sound(id) || textOf(i, "held") != standing(r) {
 		return nil, "", fmt.Errorf("%w: reservation %s", errDamaged, id)
@@ -629,21 +633,25 @@ func (s *Dynamo) free(r *Reservation, stored string) ([]step, error) {
 }
 
 func (s *Dynamo) Settle(ctx context.Context, id, attempt string, o core.Outcome) error {
-	cancelled := false
+	fenced := false
 	return retry(ctx, func() error {
 		r, stored, err := s.reservation(ctx, id)
+		if errors.Is(err, errDamaged) && o == core.NotDone {
+			// Nobody can repair it from here, so to come back would only take the place of others. The attempt takes nothing.
+			return s.cancel(ctx, attempt)
+		}
 		if err != nil {
 			return err
 		}
 		if r == nil || r.Attempt != attempt {
-			if o != core.NotDone || cancelled {
+			if o != core.NotDone || fenced {
 				return nil
 			}
 			// Its write may still be on the way. After this it cannot come, and what came before is there to be read.
 			if err := s.cancel(ctx, attempt); err != nil {
 				return err
 			}
-			cancelled = true
+			fenced = true
 			return errAgain
 		}
 		if !r.Held {
@@ -655,7 +663,8 @@ func (s *Dynamo) Settle(ctx context.Context, id, attempt string, o core.Outcome)
 			if err != nil {
 				return err
 			}
-			return s.commit(ctx, steps...)
+			// An older write of this attempt may still be on the way too.
+			return s.commit(ctx, append(steps, s.put(cancelled(attempt), "", nil, nil))...)
 		}
 		i, err := held(r)
 		if err != nil {

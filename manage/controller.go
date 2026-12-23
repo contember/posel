@@ -35,9 +35,8 @@ type Controller struct {
 
 	// changes makes check, store and activation of one change a single step.
 	changes sync.Mutex
-	// version is that of the suspensions in force, broken the last revision that did not run here.
-	version int64
-	broken  int
+	// broken is the last revision that did not run here.
+	broken int
 	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
 	// outage of the store is logged again.
 	patience, remind time.Duration
@@ -168,16 +167,13 @@ func (c *Controller) Fix(ctx context.Context, spec *core.Spec) error {
 	}
 }
 
-// publish brings the stored suspensions into force and waits for the calls they cut.
+// publish brings the stored suspensions into force and waits for the calls they cut. It takes them whatever their version
+// is: a restored state counts up again to numbers that this instance has seen with another content.
 func (c *Controller) publish(ctx context.Context) error {
 	list, version, err := c.store.Suspensions(ctx)
-	if err != nil || version == c.version {
+	if err != nil {
 		return err
 	}
-	if version < c.version {
-		return fmt.Errorf("the suspensions went back from version %d to %d; those known here hold", c.version, version)
-	}
-	c.version = version
 	if left := c.app.SetSuspensions(list, version); left > 0 {
 		c.log.Error("some calls may still reach their vendor after a stop", "calls", left)
 	}

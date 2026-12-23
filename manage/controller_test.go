@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -475,10 +476,62 @@ func TestStopsArriveInTrouble(t *testing.T) {
 	if err := <-hangs; !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > 20*time.Second {
 		t.Errorf("the change ended after %s: %v", time.Since(began), err)
 	}
-	// A state that went back would lift the stop.
-	b.version++
-	if err := b.follow(t.Context()); err == nil || !b.stopped(t, "shop") {
-		t.Errorf("an older list of stops: %v", err)
+}
+
+// The state is replaced by an older copy under a running instance, and new changes count up to numbers that it knows.
+// Whatever it had seen, a stop that is confirmed holds.
+func TestConfirmedStopsHoldAfterARestore(t *testing.T) {
+	names := []string{"cards", "mail", "shop"}
+	for lost := range 4 {
+		path := filepath.Join(t.TempDir(), "state.db")
+		i := newInstance(t, path)
+		s, err := core.ParseSpec([]byte(`
+apiVersion: posel/v1
+trust: {platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: /none}}
+principals: {web: {identities: [{trust: platform, subject: role-web}]}}
+upstreams: {before: {origin: 'https://before.example.com'}, cards: {origin: 'https://cards.example.com'}, mail: {origin: 'https://mail.example.com'}, shop: {origin: 'https://shop.example.com'}}
+grants:
+  before: {principal: web, upstream: before, method: GET, path: /orders}
+  cards: {principal: web, upstream: cards, method: GET, path: /orders}
+  mail: {principal: web, upstream: mail, method: GET, path: /orders}
+  shop: {principal: web, upstream: shop, method: GET, path: /orders}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := i.apply(t.Context(), s, 0, "ann", 0); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := func(name string) {
+			t.Helper()
+			if _, err := i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: name, Reason: "incident"}, "olga"); err != nil {
+				t.Fatalf("%d changes lost: %v", lost, err)
+			}
+		}
+		for range lost {
+			stop("before")
+		}
+		if err := os.WriteFile(path+".copy", raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := state.OpenFile(path + ".copy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restored.Close()
+		i.store = restored
+		for n, name := range names {
+			stop(name)
+			for _, confirmed := range names[:n+1] {
+				if !i.stopped(t, confirmed) {
+					t.Errorf("%d changes lost, after stop %d: %s is not stopped", lost, n+1, confirmed)
+				}
+			}
+		}
 	}
 }
 

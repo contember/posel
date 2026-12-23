@@ -301,7 +301,7 @@ func reservation(tx *bbolt.Tx, id string) (*Reservation, error) {
 	}
 	r := &Reservation{}
 	if err := json.Unmarshal(raw, r); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: reservation %s: %w", errDamaged, id, err)
 	}
 	if !r.sound(id) {
 		return nil, fmt.Errorf("%w: reservation %s", errDamaged, id)
@@ -357,6 +357,9 @@ func free(tx *bbolt.Tx, r *Reservation) error {
 func (s *File) Settle(_ context.Context, id, attempt string, o core.Outcome) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		r, err := reservation(tx, id)
+		if errors.Is(err, errDamaged) && o == core.NotDone {
+			return nil // it is not repaired by coming back
+		}
 		if err != nil || r == nil || !r.Held || r.Attempt != attempt {
 			return err
 		}

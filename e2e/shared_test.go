@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -63,6 +65,12 @@ func (l *line) set(cut bool) {
 	}
 }
 
+func tables() *dynamodb.Client {
+	return dynamodb.New(dynamodb.Options{
+		Region: "eu-central-1", BaseEndpoint: aws.String(os.Getenv("POSEL_TEST_DYNAMODB")), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+	})
+}
+
 // table makes a table in the local DynamoDB. The state and the environment are for the instances that share it.
 func table(t *testing.T) (state string, env []string, way *line) {
 	endpoint := os.Getenv("POSEL_TEST_DYNAMODB")
@@ -70,7 +78,7 @@ func table(t *testing.T) (state string, env []string, way *line) {
 		t.Skip("POSEL_TEST_DYNAMODB is not set")
 	}
 	name := "posel-" + rand.Text()
-	db := dynamodb.New(dynamodb.Options{Region: "eu-central-1", BaseEndpoint: &endpoint, Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")})
+	db := tables()
 	must(db.CreateTable(t.Context(), &dynamodb.CreateTableInput{
 		TableName: &name, BillingMode: types.BillingModePayPerRequest,
 		AttributeDefinitions: []types.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: "S"}, {AttributeName: aws.String("sk"), AttributeType: "S"}},
@@ -125,6 +133,37 @@ func TestInstancesShareState(t *testing.T) {
 	way.set(false)
 	eventually(t, "the log says that it is over", func() bool { return strings.Contains(a.log.String(), "the state can be read again") })
 	a.soap(refundXML(message(200), "1")).want(t, 403, "refused", "daily-limit")
+}
+
+// An application repeats an operation whose record is damaged, more often than there may be calls without an outcome.
+// The other operations go on.
+func TestDamagedOperationStopsNoOther(t *testing.T) {
+	w := newWorld(t)
+	state, env, _ := table(t)
+	w.shop()
+	p := w.controller(options{state: state, env: env})
+	p.apply(w.shopSpec(10, "  back: {principal: web, upstream: shop, method: POST, path: /back, fields: {amount: {max: 10}}, daily: {amount: amount, max: 5, once: [X-Posel-Operation]}}\n"), 0)
+	back := func(operation string) answer {
+		return p.call(ask{method: "POST", host: shopHost, uri: "/back", body: `{"amount":1}`, header: map[string]string{"X-Posel-Operation": operation}})
+	}
+	back("operation-1").want(t, 200, "answered", "")
+	var day struct{ Reservations []struct{ ID string } }
+	if err := json.Unmarshal([]byte(p.ok("viewer", "limits", time.Now().UTC().Format(time.DateOnly))), &day); err != nil || len(day.Reservations) != 1 {
+		t.Fatalf("%+v %v", day, err)
+	}
+	_, name, _ := strings.Cut(state, "table: ")
+	name, _, _ = strings.Cut(name, ",")
+	must(tables().PutItem(t.Context(), &dynamodb.PutItemInput{TableName: &name, Item: map[string]types.AttributeValue{
+		"pk": &types.AttributeValueMemberS{Value: "reservation"}, "sk": &types.AttributeValueMemberS{Value: day.Reservations[0].ID},
+		"record": &types.AttributeValueMemberS{Value: "null"}, "held": &types.AttributeValueMemberS{Value: "yes"},
+	}}))
+	for range 505 {
+		back("operation-1").want(t, 503, "maybe-sent", "state-unavailable")
+	}
+	back("operation-2").want(t, 200, "answered", "")
+	if status := p.ok("viewer", "status"); !strings.Contains(status, `"unwrittenOutcomes": 0`) {
+		t.Errorf("%s", status)
+	}
 }
 
 // A spec from a file is applied at the start, once for the same content, and the API does not change it.

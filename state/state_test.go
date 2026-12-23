@@ -77,6 +77,22 @@ func TestDamagedFile(t *testing.T) {
 		}
 		_ = s.Close()
 	}
+
+	// Damage under a running instance: an attempt that was given up does not come back for ever, an outcome does.
+	s, err := OpenFile(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.db.Update(put(bHeld, []byte("a"), []byte("{"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Settle(t.Context(), "a", "2", core.NotDone); err != nil {
+		t.Errorf("giving up: %v", err)
+	}
+	if err := s.Settle(t.Context(), "a", "1", core.Done); !errors.Is(err, errDamaged) {
+		t.Errorf("an outcome was lost: %v", err)
+	}
 }
 
 // testTable makes a table in the local DynamoDB, whose address is in the variable.
@@ -271,6 +287,22 @@ func TestLateReservation(t *testing.T) {
 	}
 }
 
+// An older write of an attempt that was given back takes nothing any more.
+func TestAttemptIsGivenBackForGood(t *testing.T) {
+	s := testTable(t)
+	r := core.Reservation{ID: "a", Attempt: "1", Counter: "refunds", Day: "2026-03-01", Amount: 100}
+	if err := errors.Join(s.Reserve(t.Context(), r, 100, 0), s.Settle(t.Context(), "a", "1", core.NotDone)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reserve(t.Context(), r, 100, 0); !errors.Is(err, errCancelled) {
+		t.Errorf("the same attempt: %v", err)
+	}
+	r.Attempt = "2"
+	if err := s.Reserve(t.Context(), r, 100, 0); err != nil {
+		t.Errorf("the next attempt: %v", err)
+	}
+}
+
 // Whatever a call may write about itself leaves room for how it ends, in a record of at most 400 KB.
 func TestLargestReservation(t *testing.T) {
 	s := testTable(t)
@@ -341,6 +373,7 @@ func TestDamagedTable(t *testing.T) {
 		"no standing":      func(i item) { delete(i, "held") },
 		"another standing": func(i item) { i["held"] = text("released") },
 		"no content":       func(i item) { i["record"] = text("null") },
+		"half a record":    func(i item) { i["record"] = text(`{"id":"b",`) },
 		"another ID":       func(i item) { i["record"] = text(strings.Replace(textOf(i, "record"), `"id":"b"`, `"id":"c"`, 1)) },
 		"no attempt": func(i item) {
 			i["record"] = text(strings.Replace(textOf(i, "record"), `"attempt":"1"`, `"attempt":""`, 1))
@@ -356,6 +389,19 @@ func TestDamagedTable(t *testing.T) {
 		}
 		if earlier, err := s.Earlier(ctx, "b", "2"); !errors.Is(err, errDamaged) {
 			t.Errorf("a reservation with %s: earlier %v %v", name, earlier, err)
+		}
+		// The core gives such an attempt up. It must not come back for ever, and its late write takes nothing.
+		if err := s.Settle(ctx, "b", "2", core.NotDone); err != nil {
+			t.Errorf("a reservation with %s: giving up: %v", name, err)
+		}
+		if i, err := s.get(ctx, pkCancelled, "2"); err != nil || i == nil {
+			t.Errorf("a reservation with %s: the attempt is not cancelled: %v", name, err)
+		}
+		if _, err := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: s.table, Key: key(pkCancelled, "2")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Settle(ctx, "b", "1", core.Done); !errors.Is(err, errDamaged) {
+			t.Errorf("a reservation with %s: an outcome was lost: %v", name, err)
 		}
 	}
 }
@@ -456,20 +502,20 @@ func suite(t *testing.T, open func(*testing.T) Store, die func(*testing.T, Store
 		is(t, "release of the attempt before", s.Release(ctx, "a", "1", "alice", "x"), ErrOtherAttempt)
 		is(t, "release of an unknown one", s.Release(ctx, "a", "2", "alice", "x"), nil)
 
-		done := refund("b", "1", 20)
+		done := refund("b", "3", 20)
 		is(t, "reserve", s.Reserve(ctx, done, 100, 0), nil)
-		is(t, "done", s.Settle(ctx, "b", "1", core.Done), nil)
-		is(t, "release of a done one", s.Release(ctx, "b", "1", "alice", "x"), ErrDone)
+		is(t, "done", s.Settle(ctx, "b", "3", core.Done), nil)
+		is(t, "release of a done one", s.Release(ctx, "b", "3", "alice", "x"), ErrDone)
 
 		// Its instance died in the middle: nobody will write down how it ended.
-		lost := refund("c", "1", 40)
+		lost := refund("c", "4", 40)
 		lost.Until = time.Now().Add(-time.Second)
 		is(t, "reserve", s.Reserve(ctx, lost, 100, 0), nil)
 		if got := total(t, s, "2026-03-01"); got != 60 {
 			t.Errorf("total %d", got)
 		}
 		die(t, s)
-		is(t, "release of a lost one", s.Release(ctx, "c", "1", "alice", "x"), nil)
+		is(t, "release of a lost one", s.Release(ctx, "c", "4", "alice", "x"), nil)
 		if got := total(t, s, "2026-03-01"); got != 20 {
 			t.Errorf("total %d", got)
 		}
