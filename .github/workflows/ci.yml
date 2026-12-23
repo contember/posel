@@ -67,7 +67,7 @@ jobs:
       - name: The image is built with the Go that the tests run on
         run: |
           built=$(docker run --rm "$(docker build --quiet --target build .)" go env GOVERSION)
-          tested=go$(sed -n 's/^go //p' go.mod)
+          tested=go$(awk '$1 == "go" {print $2}' go.mod)
           test "$built" = "$tested" || { echo "::error::Dockerfile builds with $built, go.mod names $tested"; exit 1; }
       - name: The image starts as it is meant to run
         run: docker run --rm --read-only --cap-drop ALL --volume "$PWD/examples:/etc/posel:ro" posel check --config /etc/posel/posel.yaml
