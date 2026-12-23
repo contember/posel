@@ -256,7 +256,7 @@ func flattenTree(path string, v any, out map[string]string) {
 		}
 	case []any:
 		if path == "daily.once" || path == "daily.by" {
-			// Their order is a part of the total and of an operation's identity.
+			// The order of both is a part of an operation's identity, that of `by` of the total too.
 			raw, _ := json.Marshal(v)
 			out[path] = string(raw)
 			return
