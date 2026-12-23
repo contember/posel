@@ -46,7 +46,7 @@ func instanceOver(t *testing.T, file *state.File) *instance {
 	t.Helper()
 	i := &instance{file: file, logs: &strings.Builder{}}
 	log := slog.New(slog.NewTextHandler(i.logs, nil))
-	app, err := core.New(core.Config{}, log)
+	app, err := core.New(core.Config{Ledger: file}, log)
 	if err != nil {
 		t.Fatal(err)
 	}

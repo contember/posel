@@ -53,6 +53,10 @@ func OpenFile(path string) (*File, error) {
 
 func (s *File) Close() error { return s.db.Close() }
 
+func (s *File) Share(func() Report) {}
+
+func (s *File) Others(context.Context) ([]Report, error) { return nil, nil }
+
 func number[T int | int64 | uint64](n T) []byte { return binary.BigEndian.AppendUint64(nil, uint64(n)) }
 
 // readNumber takes a missing record for zero and a damaged one for an error: zero would open a limit anew.

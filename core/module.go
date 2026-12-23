@@ -108,6 +108,11 @@ func load[T any](c *Context, kind string, raw json.RawMessage) (T, error) {
 	return typed, nil
 }
 
+// Identity makes an identity module of the operator's own settings. The app releases it at its end.
+func (a *App) Identity(raw json.RawMessage) (IdentitySource, error) {
+	return load[IdentitySource](a.context, "identity", raw)
+}
+
 // DecodeJSON refuses unknown fields and data after the document.
 func DecodeJSON(data []byte, target any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))

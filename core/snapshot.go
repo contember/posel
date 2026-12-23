@@ -148,15 +148,6 @@ func (s *Snapshot) identify(r *http.Request) (string, []Identity, *Failure) {
 	return principal, proven, nil
 }
 
-// decided describes a judged request to the brake, for explain.
-func (s *Snapshot) decided(q *Request, grant string) *Decision {
-	g := s.Spec.Grants[grant]
-	return &Decision{
-		Principal: q.Principal, Upstream: q.Upstream, Method: q.Method, Grant: grant,
-		origin: s.Spec.Upstreams[q.Upstream].Origin, identities: s.Spec.Principals[g.Principal].Identities, pattern: g.Path, operation: g.Operation,
-	}
-}
-
 // Request is what the rules judge.
 type Request struct {
 	Principal, Upstream, Method string

@@ -32,6 +32,9 @@ type Controller struct {
 	store state.Store
 	roles map[string][]string
 	log   *slog.Logger
+	// identity proves an application that reads the state. Its callers have roles of their own; nil lets none in.
+	identity core.IdentitySource
+	callers  map[string][]string
 
 	// changes makes check, store and activation of one change a single step.
 	changes sync.Mutex
@@ -40,6 +43,8 @@ type Controller struct {
 	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
 	// outage of the store is logged again.
 	patience, remind time.Duration
+	// days are the last readings of single days, for requests that come close together.
+	days days
 	// fixed means that the spec comes from a file, so the API does not change it.
 	fixed bool
 }
@@ -53,12 +58,30 @@ func NewController(app *core.App, store state.Store, roles map[string][]string, 
 			}
 		}
 	}
-	return &Controller{app: app, store: store, roles: roles, log: log, patience: 10 * time.Second, remind: time.Minute}, nil
+	return &Controller{app: app, store: store, roles: roles, log: log, days: days{shared: 5 * time.Second}, patience: 10 * time.Second, remind: time.Minute}, nil
+}
+
+// Admit lets in applications that prove themselves by a token instead of a certificate. The callers are a map from the
+// token's subject to its roles.
+func (c *Controller) Admit(source core.IdentitySource, callers map[string][]string) error {
+	for who, list := range callers {
+		// A token that proves nothing has an empty subject.
+		if who == "" {
+			return errors.New("a caller has an empty subject")
+		}
+		// The API records who made a change. An application acts for a person whom a token does not name.
+		if len(list) != 1 || list[0] != Viewer {
+			return fmt.Errorf("%s: an application can only be a viewer", who)
+		}
+	}
+	c.identity, c.callers = source, callers
+	return nil
 }
 
 // Restore takes over the stored state. Suspensions come first and do not depend on the spec, so they hold even when
 // this binary cannot run the stored revision.
 func (c *Controller) Restore(ctx context.Context) error {
+	c.store.Share(c.report)
 	if err := c.sync(ctx); err != nil {
 		return err
 	}

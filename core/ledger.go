@@ -131,9 +131,33 @@ func (d *Decision) identity(g *Grant) (id, counter string, about map[string]stri
 		}
 		return out
 	}
-	counter = digest(append([]string{d.origin, d.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}, pick(g.Daily.By)...))
+	pick(g.Daily.By)
+	counter = g.counter(d.origin, about)
 	return digest(slices.Concat([]string{counter}, parameters, pick(g.Daily.Once))), counter, about
 }
+
+// counter names the total of the calls that have these values of `by`.
+func (g *Grant) counter(origin string, about map[string]string) string {
+	parts := []string{origin, g.Method, anyParam.ReplaceAllString(g.Path, "{}"), g.Operation, g.Daily.Amount}
+	for _, n := range g.Daily.By {
+		parts = append(parts, n, about[n])
+	}
+	return digest(parts)
+}
+
+// TakesFrom says whether the reservation is in a total that the grant's daily limit bounds, and which values of `by`
+// that total is for. Grants of several callers can share one.
+func (s *Spec) TakesFrom(r *Reservation, grant string) (by map[string]string, ok bool) {
+	g := s.Grants[grant]
+	by = map[string]string{}
+	for _, n := range g.Daily.By {
+		by[n] = r.About[n]
+	}
+	return by, r.Counter == g.counter(s.Upstreams[g.Upstream].Origin, by)
+}
+
+// Day is the one that a call at the given time belongs to.
+func (d *Daily) Day(at time.Time) string { return at.In(d.zone).Format(time.DateOnly) }
 
 // reservation describes what a judged call takes from its grant's limit. It ends within `patience`.
 func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) (Reservation, *Failure) {
@@ -155,7 +179,7 @@ func (d *Decision) reservation(g *Grant, now time.Time, patience time.Duration) 
 	}
 	return Reservation{
 		ID: id, Attempt: rand.Text(), Counter: counter,
-		Day: now.In(g.Daily.zone).Format(time.DateOnly), Amount: amount, About: about,
+		Day: g.Daily.Day(now), Amount: amount, About: about,
 		Principal: d.Principal, Upstream: d.Upstream, Grant: d.Grant, Call: d.CallID, At: now.UTC(), Until: now.UTC().Add(patience),
 	}, nil
 }

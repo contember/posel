@@ -22,3 +22,6 @@ management:
   roles:
     spiffe://example.org/people/alice: [viewer, operator, deployer]
     spiffe://example.org/people/bob: [viewer, auditor]
+  # An application that shows the state of the integrations. Its audience is not the one for calls.
+  identity: {module: token, issuer: https://issuer.example.com, audience: posel-manage, keys: https://issuer.example.com/jwks.json}
+  callers: {"arn:aws:iam::123456789012:role/app-web": [viewer]}

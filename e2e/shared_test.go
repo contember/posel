@@ -115,6 +115,14 @@ func TestInstancesShareState(t *testing.T) {
 		t.Fatalf("%d refunds passed, totals %d and %d", passed, a.total(), b.total())
 	}
 
+	// Whichever is asked knows of the other and adds up the calls of both: at least 40 refunds and a lookup.
+	eventually(t, "both count as one", func() bool {
+		ofA, ofB := a.integrations(), b.integrations()
+		calls := ofA.of(t, "cards").Calls
+		return len(ofA.Instances) == 2 && len(ofB.Instances) == 2 && ofA.Instances[1].Revision == 1 &&
+			calls.Answered >= 11 && calls.Answered == ofB.of(t, "cards").Calls.Answered && calls.Answered+calls.Refused+calls.MaybeSent >= 41
+	})
+
 	id := strings.TrimSpace(b.ok("operator", "pause", "--upstream", "cards", "--reason", "incident"))
 	eventually(t, "the stop holds at the other one", func() bool { return a.soap(lookupXML(message(2))).reason == "suspended" })
 	b.soap(lookupXML(message(2))).refused(t, "suspended")

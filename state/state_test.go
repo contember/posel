@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,13 +115,13 @@ func testTable(t *testing.T) *Dynamo {
 	}
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	s, err := OpenDynamo(t.Context(), c)
+	s, err := OpenDynamo(t.Context(), c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	c.Table = "missing"
-	if _, err := OpenDynamo(t.Context(), c); err == nil {
+	if _, err := OpenDynamo(t.Context(), c, slog.Default()); err == nil {
 		t.Error("a missing table did not show")
 	}
 	return s
@@ -132,7 +134,10 @@ func TestDynamo(t *testing.T) {
 // silent makes the instance one that has not written for long.
 func silent(t *testing.T, s *Dynamo) {
 	t.Helper()
-	i := key(pkInstance, s.instance)
+	i, err := s.get(t.Context(), pkInstance, s.instance)
+	if err != nil {
+		t.Fatal(err)
+	}
 	i["seen"] = whole(time.Now().Add(-silence).Unix())
 	if _, err := s.client.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: s.table, Item: i}); err != nil {
 		t.Fatal(err)
@@ -143,7 +148,7 @@ func silent(t *testing.T, s *Dynamo) {
 // clock says about the call.
 func TestReleaseAtAnotherInstance(t *testing.T) {
 	a := testTable(t)
-	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *a.table, Region: "eu-central-1", Endpoint: os.Getenv("POSEL_TEST_DYNAMODB")})
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *a.table, Region: "eu-central-1", Endpoint: os.Getenv("POSEL_TEST_DYNAMODB")}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +189,7 @@ func openBehind(t *testing.T, s *Dynamo, before func(action, body string)) *Dyna
 		forward.ServeHTTP(w, r)
 	}))
 	t.Cleanup(line.Close)
-	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *s.table, Region: "eu-central-1", Endpoint: line.URL})
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *s.table, Region: "eu-central-1", Endpoint: line.URL}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,5 +745,126 @@ func TestUnknownStopsAreAnError(t *testing.T) {
 		if _, _, err := s.Suspensions(t.Context()); err == nil || !strings.Contains(err.Error(), "suspension") {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// Each instance tells the others about itself. One that is silent, or has nothing to tell yet, is not among them.
+func TestReports(t *testing.T) {
+	a := testTable(t)
+	b, err := OpenDynamo(t.Context(), DynamoDB{Table: *a.table, Region: "eu-central-1", Endpoint: os.Getenv("POSEL_TEST_DYNAMODB")}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	others := func(s *Dynamo) []Report {
+		t.Helper()
+		list, err := s.Others(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	if list := others(a); len(list) != 0 {
+		t.Errorf("before the first report: %+v", list)
+	}
+	at := time.Now().UTC()
+	b.Share(func() Report {
+		return Report{Binary: "x", Revision: 7, Seen: at, Since: at, Calls: map[string]core.Traffic{"https://shop.example.com": {Answered: 3, LastAnswered: &at}}}
+	})
+	if err := b.tell(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	list := others(a)
+	if len(list) != 1 || list[0].Revision != 7 || list[0].Calls["https://shop.example.com"].Answered != 3 || !list[0].Seen.Equal(at) {
+		t.Errorf("%+v", list)
+	}
+	if list := others(b); len(list) != 0 {
+		t.Errorf("it is not another one to itself: %+v", list)
+	}
+
+	// One that nobody can read hides only itself.
+	logs := &strings.Builder{}
+	a.log = slog.New(slog.NewTextHandler(logs, nil))
+	broken := key(pkReport, "newer")
+	broken["seen"], broken["record"] = whole(time.Now().Unix()), text(`{"revision":"seven"}`)
+	if _, err := a.client.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: a.table, Item: broken}); err != nil {
+		t.Fatal(err)
+	}
+	if list := others(a); len(list) != 1 || !strings.Contains(logs.String(), "instance=newer") {
+		t.Errorf("beside an unreadable one: %+v, %s", list, logs)
+	}
+
+	old, err := a.get(t.Context(), pkReport, b.instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old["seen"] = whole(time.Now().Add(-silence).Unix())
+	if _, err := a.client.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: a.table, Item: old}); err != nil {
+		t.Fatal(err)
+	}
+	if list := others(a); len(list) != 0 {
+		t.Errorf("after the silence: %+v", list)
+	}
+}
+
+// A report that does not fit into the table must not let others take a living instance for gone, and is not silent.
+func TestLargeReportKeepsTheSignOfLife(t *testing.T) {
+	s := testTable(t)
+	_ = s.Close()
+	logs := &strings.Builder{}
+	s.log = slog.New(slog.NewTextHandler(logs, nil))
+	beats := 0
+	s.Share(func() Report {
+		beats++
+		return Report{Binary: strings.Repeat("x", 401<<10)}
+	})
+	silent(t, s)
+	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer stop()
+	s.signs(ctx, 10*time.Millisecond)
+	s.beating.Wait()
+	if lives, _, err := s.lives(t.Context(), s.instance); err != nil || !lives {
+		t.Errorf("it looks gone: %v", err)
+	}
+	if beats < 2 || strings.Count(logs.String(), "cannot tell the others") != 1 || strings.Contains(logs.String(), "that it lives") {
+		t.Errorf("after %d beats: %s", beats, logs)
+	}
+	logs.Reset()
+	s.table = aws.String("missing")
+	s.Share(func() Report { return Report{} })
+	ctx, stop = context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer stop()
+	s.signs(ctx, 10*time.Millisecond)
+	s.beating.Wait()
+	if strings.Count(logs.String(), "that it lives") != 1 {
+		t.Errorf("without the table: %s", logs)
+	}
+}
+
+// The table answers one of the two and not the other. The sign of life keeps its beat.
+func TestReportThatHangs(t *testing.T) {
+	a := testTable(t)
+	var lives, reports atomic.Int32
+	hang := make(chan struct{})
+	b := openBehind(t, a, func(action, body string) {
+		switch {
+		case action != "PutItem":
+		case strings.Contains(body, `"`+pkReport+`"`):
+			reports.Add(1)
+			<-hang
+		case strings.Contains(body, `"`+pkInstance+`"`):
+			lives.Add(1)
+		}
+	})
+	defer close(hang)
+	_ = b.Close()
+	b.Share(func() Report { return Report{} })
+	lives.Store(0)
+	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer stop()
+	b.signs(ctx, 10*time.Millisecond)
+	b.beating.Wait()
+	if lives.Load() < 5 || reports.Load() != 1 {
+		t.Errorf("%d signs of life beside %d reports", lives.Load(), reports.Load())
 	}
 }

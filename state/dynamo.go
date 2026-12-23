@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -36,23 +39,27 @@ type Dynamo struct {
 	table  *string
 	// instance names this opening. Its record says when it last wrote.
 	instance string
+	report   atomic.Pointer[func() Report]
+	log      *slog.Logger
 	stop     context.CancelFunc
-	stopped  chan struct{}
+	beating  sync.WaitGroup
 }
 
 // An instance writes that it lives every beat. After the silence the others take it for gone.
 const (
 	beat    = 5 * time.Second
 	silence = 30 * time.Second
+	// forgotten is when the table may delete the record, by its attribute `expires`.
+	forgotten = 24 * time.Hour
 )
 
 // OpenDynamo reads and writes once, so a missing table or a missing right shows at the start.
-func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
+func OpenDynamo(ctx context.Context, c DynamoDB, log *slog.Logger) (*Dynamo, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(c.Region))
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	s := &Dynamo{instance: cryptorand.Text(), stopped: make(chan struct{}), table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+	s := &Dynamo{instance: cryptorand.Text(), log: log, table: aws.String(c.Table), client: dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
 		}
@@ -65,26 +72,53 @@ func OpenDynamo(ctx context.Context, c DynamoDB) (*Dynamo, error) {
 	}
 	living, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
-	go func() {
-		defer close(s.stopped)
-		for {
-			select {
-			case <-living.Done():
-				return
-			case <-time.After(beat):
-			}
-			// A failure is not worth a line of its own: whoever reads the state logs that too.
-			limited, cancel := context.WithTimeout(living, beat)
-			_ = s.live(limited)
-			cancel()
-		}
-	}()
+	s.signs(living, beat)
 	return s, nil
 }
 
-func (s *Dynamo) live(ctx context.Context) error {
-	i := key(pkInstance, s.instance)
-	i["seen"] = whole(time.Now().Unix())
+// signs begins to write that the instance lives, and what it tells the others. They are two records and do not wait for
+// each other: a report that is too large or hangs must not make a living instance look gone.
+func (s *Dynamo) signs(ctx context.Context, every time.Duration) {
+	s.beating.Go(func() {
+		s.repeat(ctx, every, s.live, "this instance cannot write that it lives; after 30 seconds the others take it for gone")
+	})
+	s.beating.Go(func() { s.repeat(ctx, every, s.tell, "this instance cannot tell the others about its calls") })
+}
+
+func (s *Dynamo) repeat(ctx context.Context, every time.Duration, write func(context.Context) error, failure string) {
+	for failing := false; ; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+		limited, cancel := context.WithTimeout(ctx, beat)
+		err := write(limited)
+		cancel()
+		if err != nil && !failing && ctx.Err() == nil {
+			s.log.Error(failure, "error", err)
+		}
+		failing = err != nil
+	}
+}
+
+func (s *Dynamo) live(ctx context.Context) error { return s.sign(ctx, key(pkInstance, s.instance)) }
+
+func (s *Dynamo) tell(ctx context.Context) error {
+	report := s.report.Load()
+	if report == nil {
+		return nil
+	}
+	i, err := record(pkReport, s.instance, (*report)())
+	if err != nil {
+		return err
+	}
+	return s.sign(ctx, i)
+}
+
+// sign writes the record with the time, and with the end of its use to the others.
+func (s *Dynamo) sign(ctx context.Context, i item) error {
+	i["seen"], i["expires"] = whole(time.Now().Unix()), whole(time.Now().Add(forgotten).Unix())
 	_, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: s.table, Item: i})
 	return err
 }
@@ -104,7 +138,33 @@ func (s *Dynamo) lives(ctx context.Context, instance string) (lives bool, silent
 	if i != nil {
 		condition, values = "seen = :seen", item{":seen": whole(seen)}
 	}
-	return time.Since(time.Unix(seen, 0)) < silence, s.check(key(pkInstance, instance), condition, values, errAgain), nil
+	return recent(seen), s.check(key(pkInstance, instance), condition, values, errAgain), nil
+}
+
+func recent(seen int64) bool { return time.Since(time.Unix(seen, 0)) < silence }
+
+// Share takes effect with the next beat.
+func (s *Dynamo) Share(report func() Report) { s.report.Store(&report) }
+
+func (s *Dynamo) Others(ctx context.Context) ([]Report, error) {
+	var out []Report
+	in := &dynamodb.QueryInput{KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: item{":pk": text(pkReport)}}
+	err := s.query(ctx, in, 0, func(i item) error {
+		instance := textOf(i, "sk")
+		seen, err := wholeOf(i, "seen")
+		if err == nil && (instance == s.instance || !recent(seen)) {
+			return nil
+		}
+		r, unreadable := read[Report](i)
+		if err = errors.Join(err, unreadable); err != nil {
+			// Maybe a newer version wrote it. What the others tell is still worth showing.
+			s.log.Error("the report of another instance cannot be read", "instance", instance, "error", err)
+			return nil
+		}
+		out = append(out, *r)
+		return nil
+	})
+	return out, err
 }
 
 type item = map[string]types.AttributeValue
@@ -119,6 +179,7 @@ const (
 	pkAudit       = "audit"
 	pkReservation = "reservation"
 	pkInstance    = "instance"
+	pkReport      = "report"
 	pkCancelled   = "cancelled"
 	pkDay         = "day/"
 	skTotal       = "total/"
@@ -741,7 +802,7 @@ func (s *Dynamo) Limits(ctx context.Context, day string) (*Limits, error) {
 
 func (s *Dynamo) Close() error {
 	s.stop()
-	<-s.stopped
+	s.beating.Wait()
 	return nil
 }
 
