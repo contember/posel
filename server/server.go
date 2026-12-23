@@ -103,7 +103,7 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 	}
 	defer app.Close()
 
-	failed := make(chan error, 2)
+	failed := make(chan error, 3)
 	var management *listener
 	if m := b.Management; m != nil {
 		controller, err := manage.NewController(app, store, m.Roles, logger)
@@ -161,6 +161,15 @@ func Run(ctx context.Context, b *Bootstrap, logs io.Writer) (err error) {
 		if l != nil {
 			go func() { failed <- l.server.Serve(l.socket) }()
 		}
+	}
+	if b.Health != "" {
+		socket, err := new(net.ListenConfig).Listen(ctx, "tcp", b.Health)
+		if err != nil {
+			return fmt.Errorf("health: %w", err)
+		}
+		checks := &http.Server{Handler: health(ctx, app), ReadTimeout: healthTimeout, WriteTimeout: healthTimeout, MaxHeaderBytes: 8 << 10, ErrorLog: app.LibraryLog()}
+		defer checks.Close()
+		go func() { failed <- checks.Serve(socket) }()
 	}
 	logger.Info("listening", "address", b.Listen, "binary", core.Binary())
 

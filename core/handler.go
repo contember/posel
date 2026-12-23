@@ -98,9 +98,16 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	if f := a.brake.decide(call, d); f != nil {
 		return f
 	}
+	leave, f := a.pace.enter(u.Origin, u.Calls, time.Now())
+	if f != nil {
+		return f
+	}
+	refused := false
+	defer func() { leave(refused) }()
 	res, err := u.transport.send(ctx, call.cancel, d, r.Header)
 	call.hush()
 	if err != nil {
+		refused = AsFailure(err).Result == Refused
 		return err
 	}
 	if err := deliver(ctx, w, res); err != nil {

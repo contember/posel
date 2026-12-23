@@ -42,6 +42,9 @@ func main() {
 		return server.Run(ctx, b, os.Stderr)
 	})
 	withConfig("check", "Checks a bootstrap file and its spec without starting", func(b *server.Bootstrap) error { return server.Check(b, os.Stderr) })
+	withConfig("health", "Asks the instance with this bootstrap on this machine whether it is ready", func(b *server.Bootstrap) error {
+		return server.Healthy(context.Background(), b)
+	})
 	manage.AddCommands(root)
 	if err := root.Execute(); err != nil {
 		os.Exit(1)

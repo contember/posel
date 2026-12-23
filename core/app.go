@@ -40,6 +40,7 @@ type App struct {
 	// exchange opens a new connection every time, so a module's own request is never repeated behind our back.
 	exchange *http.Transport
 	brake    *brake
+	pace     *pace
 	ledger   Ledger
 	settler  *settler
 
@@ -55,7 +56,7 @@ const (
 
 // New prepares an app without a spec: every call is refused until Activate.
 func New(config Config, logger *slog.Logger) (*App, error) {
-	a := &App{log: logger, Network: config.Network, Tokens: NewTokens(), brake: newBrake(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
+	a := &App{log: logger, Network: config.Network, Tokens: NewTokens(), brake: newBrake(), pace: newPace(), callerTimeout: config.CallerTimeout, ledger: config.Ledger, settler: newSettler(config.Ledger, logger)}
 	if a.Network == nil {
 		a.Network = &Network{}
 	}
@@ -250,8 +251,14 @@ func (a *App) Unreadable(ctx context.Context, refs []Ref) ([]string, error) {
 	return out, nil
 }
 
+// revision is set by a build without the repository, such as that of the image.
+var revision string
+
 // Binary identifies the build.
 func Binary() string {
+	if revision != "" {
+		return revision
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "unknown"

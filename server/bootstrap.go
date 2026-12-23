@@ -17,8 +17,10 @@ type Bootstrap struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 	// Listen is the address for applications.
-	Listen   string     `json:"listen"`
-	TLS      KeyPair    `json:"tls"`
+	Listen string  `json:"listen"`
+	TLS    KeyPair `json:"tls"`
+	// Health is an address where a platform asks over plain HTTP whether the instance is ready.
+	Health   string     `json:"health,omitempty"`
 	LogLevel slog.Level `json:"logLevel,omitempty"`
 	// GracePeriod is how long running calls may take to finish once the process is told to end.
 	GracePeriod core.Duration `json:"gracePeriod,omitempty"`

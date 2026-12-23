@@ -93,6 +93,10 @@ func effect(kind, key string) string {
 		return "target changes"
 	case strings.HasPrefix(key, "auth"):
 		return "credentials change"
+	case strings.HasPrefix(key, "calls"):
+		return "the limit of calls changes"
+	case strings.HasPrefix(key, "refusals"):
+		return "what gives an amount back to a daily limit changes"
 	}
 	return ""
 }

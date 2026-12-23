@@ -35,6 +35,16 @@ Every answer of Posel has `X-Posel-Result`:
 - `answerTimeout` of an upstream (30 seconds by default) covers the whole way to the vendor's answer: the credential, the connection, the upload and the wait. After that it is the longest silence in the middle of the answer. A stream that keeps going has no limit. An answer that Posel must verify has to be here whole within the limit. Keep the limit below the application's own, so the application gets Posel's result and not its own timeout.
 - `callerTimeout` of the bootstrap (30 seconds by default) is how long a caller may take to send its whole request, or to accept a part of the answer.
 
+## Limits of calls
+
+An upstream can bound how many calls go out, so that a fault in one application does not use up what the vendor allows:
+
+```yaml
+calls: {atOnce: 10, perMinute: 300}
+```
+
+A call over a limit is `refused` with status 429 and the reason `calls-at-once` or `calls-per-minute`. It is not queued. `perMinute` holds for any 60 seconds. A call counts once it is allowed, also when it then fails before it is sent. One that ends as `refused` after all, for example over a daily limit, gives its place in the minute back. A limit that is added while calls run counts those for `atOnce`; `perMinute` counts from then on. The counts belong to the origin, so a new revision does not start them anew, and a restart does. Each instance counts alone: with two of them the vendor may get twice as many.
+
 ## Two files
 
 - The **bootstrap** belongs to the operator: ports, certificates, secret stores and the hosts and address ranges that may be called at all. It is read once, at the start.
@@ -171,6 +181,16 @@ A login that fails means `not-sent`, with the reason `login-refused`, `login-unr
 A suspension ends a login too. It is confirmed when the login has ended, unless calls of another upstream wait for the same one.
 
 See `examples/json-login.yaml`.
+
+## Running it
+
+`Dockerfile` builds an image with the binary, CA certificates and nothing else: no shell, no root. It needs no writable disk when the state is a table. Give it the bootstrap at `/etc/posel/posel.yaml` or another `--config`. A published version is never replaced: a new image has a new tag.
+
+`health: 127.0.0.1:8081` in the bootstrap opens a port that answers `GET /health` over plain HTTP: 200 when a revision runs, 503 when none does or the process is ending. `posel health --config …` asks it from inside the container and ends with 0 or 1. Health does not depend on the state's table, a secret or a vendor: to restart Posel would mend none of them.
+
+With `management.spec` the first start is ready by itself. Without it an instance is not ready until somebody applies a spec, so give it that time before the platform replaces it.
+
+There is no address for metrics. Each call is one line of JSON in the log with its upstream, grant, result, reason and times, and a platform can count those.
 
 ## The end of the process
 
