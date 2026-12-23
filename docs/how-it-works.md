@@ -250,6 +250,8 @@ With `management.spec` the first start is ready by itself. Without it an instanc
 
 There is no address for metrics. Each call is one line of JSON in the log with its upstream, grant, result, reason and times, and a platform can count those.
 
+`grant` names the grant that allowed the call and is empty when none did. When the grants of the call's operation refused a field of its body, `refusedBy` lists them. A call that its grant allowed and the daily limit stopped names that grant. A suspension may stop a call before its grant is known.
+
 ## The end of the process
 
 On SIGTERM Posel takes no new connections and lets running calls finish for `gracePeriod` (20 seconds by default). A call that is still running then, or still being received, ends as `maybe-sent` or `not-sent` with the reason `stopping`.

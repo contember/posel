@@ -138,7 +138,7 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 	if len(names) == 0 {
 		return Refuse(miss.Reason)
 	}
-	d.Grant = names[0]
+	chosen := names[0]
 	if hasBody {
 		if len(r.Header.Values("Content-Encoding")) > 0 || len(r.Header.Values("Content-Type")) != 1 {
 			return RefuseStatus("body-unreadable", http.StatusBadRequest)
@@ -151,16 +151,18 @@ func (s *Snapshot) judge(ctx context.Context, w *recorder, r *http.Request, u *b
 		v, doc := s.judgeBody(names, u, r.Header.Get("Content-Type"), raw, d.Target)
 		switch v.Reason {
 		case "":
-			d.Grant, d.Document, d.Body = v.Grant, doc, raw
+			chosen, d.Document, d.Body = v.Grant, doc, raw
 		case "body-unreadable":
 			return RefuseStatus(v.Reason, http.StatusBadRequest)
 		case "body-too-large":
 			return RefuseStatus(v.Reason, http.StatusRequestEntityTooLarge)
 		default:
+			d.refusedBy = v.RefusedBy
 			return Refuse(v.Reason)
 		}
 	}
-	grant := s.Spec.Grants[d.Grant]
+	d.Grant = chosen
+	grant := s.Spec.Grants[chosen]
 	d.pattern, d.operation = grant.Path, grant.Operation
 	d.operationID = strings.Join(r.Header.Values(HeaderOperation), ",")
 	if grant.Daily != nil {
@@ -227,6 +229,9 @@ func (a *App) logCall(d *Decision, rec *recorder, f *Failure, took time.Duration
 		slog.String("call", d.CallID), slog.Int("revision", d.Revision), slog.String("principal", d.Principal),
 		slog.String("upstream", d.Upstream), slog.String("grant", d.Grant), slog.String("result", string(result)),
 		slog.String("reason", reason), slog.Int("status", rec.status), slog.Int64("ms", took.Milliseconds()),
+	}
+	if d.refusedBy != nil {
+		fields = append(fields, slog.Any("refusedBy", d.refusedBy))
 	}
 	if !d.sentAt.IsZero() {
 		fields = append(fields, slog.Int64("vendorMs", d.answerMs))
