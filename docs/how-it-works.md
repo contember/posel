@@ -222,7 +222,7 @@ See `examples/gpwebpay.yaml`.
 
 An upstream can have several, such as a key in a header beside `basic`. Two modules that set the same header are an error. A header that a module sets is never taken from the caller. A secret with a line end or another control character inside is not sent and the call ends as `not-sent`, `credential-unavailable`.
 
-A token and a key are one word. With a space inside, such as `Token abc`, they are not sent either: a vendor that repeats the key without the word before it would show it to the caller.
+A token and a key are one word. With a space inside, such as `Token abc`, they are not sent either: a vendor that repeats the key without the word before it would show it to the caller. A space or a tab at the end of the stored value counts too, so store the secret without it. The state of all integrations shows such a secret as `ok`, as it can be read; the call's reason is `credential-unavailable`.
 
 ## Login with a name and a password
 
