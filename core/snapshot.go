@@ -161,6 +161,8 @@ type Verdict struct {
 	Grant  string `json:"grant,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
+	// RefusedBy are all grants of the request's operation when each refused its fields. Grant and Detail are of the last.
+	RefusedBy []string `json:"refusedBy,omitempty"`
 }
 
 // Allowed is decided by the reason alone: a refusal names its grant too.
@@ -176,15 +178,15 @@ func (s *Snapshot) candidates(q *Request) ([]string, Verdict) {
 			continue
 		}
 		if field := g.Query.check(paramFields(q.Target.Query)); field != "" {
-			miss = Verdict{name, "query-refused", field}
+			miss = Verdict{Grant: name, Reason: "query-refused", Detail: field}
 			continue
 		}
 		if q.HasBody && !g.judgesBody() {
-			miss = Verdict{name, "body-refused", ""}
+			miss = Verdict{Grant: name, Reason: "body-refused"}
 			continue
 		}
 		if !q.HasBody && g.judgesBody() {
-			miss = Verdict{name, "body-missing", ""}
+			miss = Verdict{Grant: name, Reason: "body-missing"}
 			continue
 		}
 		out = append(out, name)
@@ -215,17 +217,20 @@ func (s *Snapshot) judgeBody(names []string, u *builtUpstream, contentType strin
 	// Some servers merge the query with the body and let one win.
 	for _, p := range target.Query {
 		if doc.has(p.Name) {
-			return Verdict{names[0], "query-refused", p.Name}, nil
+			return Verdict{Grant: names[0], Reason: "query-refused", Detail: p.Name}, nil
 		}
 	}
 	for _, name := range names {
 		g := s.Spec.Grants[name]
 		if g.Operation != doc.Operation {
-			miss = Verdict{name, "operation-refused", doc.Operation}
+			// A grant of the request's own operation says more about the refusal.
+			if miss.RefusedBy == nil {
+				miss = Verdict{Grant: name, Reason: "operation-refused", Detail: doc.Operation}
+			}
 			continue
 		}
 		if field := g.Fields.check(doc.Fields); field != "" {
-			miss = Verdict{name, "field-refused", field}
+			miss = Verdict{Grant: name, Reason: "field-refused", Detail: field, RefusedBy: append(miss.RefusedBy, name)}
 			continue
 		}
 		return Verdict{Grant: name}, doc

@@ -14,10 +14,11 @@ type Decision struct {
 	Revision  int
 	Principal string
 	Upstream  string
-	Grant     string
-	Method    string
-	Target    *Target
-	Document  *Document
+	// Grant allowed the call. It is empty when none did, and refusedBy may then name those of its operation.
+	Grant    string
+	Method   string
+	Target   *Target
+	Document *Document
 	// Body is the inspected body; nil when the request has none.
 	Body []byte
 
@@ -36,6 +37,7 @@ type Decision struct {
 	answerMs    int64
 	masked      bool
 	broken      string // why the caller did not get the whole answer
+	refusedBy   []string
 }
 
 // Call is an allowed request on its way out. Auth modules add credentials to it; after the last of them nothing
