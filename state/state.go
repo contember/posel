@@ -36,7 +36,8 @@ type Store interface {
 
 	// Suspensions are those in force. One that this binary does not understand is an error. They come with their version, which every change raises.
 	Suspensions(ctx context.Context) ([]core.Suspension, int64, error)
-	// Suspend returns ErrConflict when another revision is active than the one whose names the suspension knows.
+	// Suspend returns ErrConflict when another revision is active than the one whose names the suspension knows, and
+	// ErrFull when it is an application's and there are MaxStated of these.
 	Suspend(ctx context.Context, s core.Suspension, revision int) error
 	// Resume returns ErrNotFound when there is no such suspension. Stated is nil when a person ends it.
 	Resume(ctx context.Context, id, by string, stated *core.Stated) error
@@ -89,6 +90,19 @@ func (c *Change) audit() AuditRecord {
 	return AuditRecord{Actor: c.By, Action: ActionOf(c.RollbackOf), Revision: c.Expected + 1, Result: "ok"}
 }
 
+// MaxStated bounds the suspensions of all applications together. All suspensions are one record, which a table limits to
+// 400 KB, and applications must not take the room that people need to stop something.
+const MaxStated = 20
+
+// roomFor refuses one more suspension of an application. The store asks inside the change, so instances cannot pass the
+// limit together.
+func roomFor(x core.Suspension, stated int) error {
+	if x.Stated != nil && stated >= MaxStated {
+		return ErrFull
+	}
+	return nil
+}
+
 // Page asks for a part of a list, the newest first. Before 0 starts at the end.
 type Page struct {
 	Before uint64
@@ -98,6 +112,7 @@ type Page struct {
 var (
 	ErrConflict = errors.New("another revision is active")
 	ErrNotFound = errors.New("not found")
+	ErrFull     = fmt.Errorf("applications already hold %d suspensions together", MaxStated)
 
 	ErrOtherAttempt = errors.New("this attempt no longer holds the reservation")
 	ErrDone         = errors.New("the vendor confirmed that it carried the operation out")

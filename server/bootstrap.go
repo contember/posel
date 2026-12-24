@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	"github.com/contember/posel/core"
+	"github.com/contember/posel/manage"
 	"github.com/contember/posel/state"
 )
 
@@ -119,6 +121,13 @@ func (b *Bootstrap) check() error {
 	}
 	if m != nil && (m.Identity == nil) != (len(m.Callers) == 0) {
 		return errors.New("management: identity and callers belong together")
+	}
+	if m != nil && b.LogLevel > slog.LevelWarn {
+		for who, roles := range m.Callers {
+			if slices.Contains(roles, manage.Suspender) {
+				return fmt.Errorf("management: %s is a suspender, so logLevel must let warnings through: they tell of its changes", who)
+			}
+		}
 	}
 	if m != nil {
 		if err := m.State.check(); err != nil {

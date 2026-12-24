@@ -139,13 +139,15 @@ POST /v1/suspensions/k3v…/resume
 ```
 
 - It stops a whole upstream, for a time or, without `for`, until it is ended. It cannot stop a principal or a single grant.
-- It ends only the suspensions that the same application made. One that a person made with a certificate stays, so a program in wrong hands cannot lift a stop against it. An operator can end any.
+- It ends only the suspensions that the same application made. One that a person made with a certificate stays, so a program in wrong hands cannot lift a stop against it. A person who wants a stop to hold makes their own, also when the application has stopped the upstream already. An operator can end any.
 - `stated` is required, each text with up to 200 bytes. `operation` is the application's own number of the change: with it, its records can be compared with the audit.
 - **The operator's name is stated by the application, not proven.** The audit has the proven application as `actor` and the rest under `stated`. Whoever controls the application can suspend, end its suspensions and state any name.
-- Each change is a line in the log, `an application changed a suspension`, with `action`, `target`, `suspension`, `actor` and `result`. `result` is `unknown` when the state did not answer and the change may have been made. The line has no reason and no operator. Set an alarm on it, in a place the application cannot reach; `logLevel` must not be above `WARN`.
-- An application can hold 20 suspensions at a time. All suspensions are one record of the state, and it must have room for those of people.
+- Each change is a line in the log, `an application changed a suspension`, with `action`, `target`, `suspension`, `expires`, `actor` and `result`. `result` is `unknown` when the state did not answer and the change may have been made. The line has no reason and no operator. Set an alarm on it, in a place the application cannot reach. A `logLevel` that would hide it is refused at the start. A process that dies right after a change leaves it in the audit alone.
+- A suspension that reaches its end lifts itself without a line of its own.
+- All applications together can hold 20 suspensions; one more is refused with the status 409. All suspensions are one record of the state, and it must have room for those of people.
+- One change by an application is made at a time in each instance; another one meanwhile gets the status 429 and changes nothing. So a person's stop has at most one of them ahead.
 - When the answer does not come, the suspension may be in force. Ask for the state before you repeat it; a repeated one is a second suspension.
-- v0.3.0 and older cannot read a suspension made by an application. Give the role only when all instances run a newer version. Before a return to an older one, take the role away and end those suspensions. One that has ended leaves the state only with the next change of any suspension, so make one more and end it.
+- v0.3.0 and older do not start with a suspension made by an application in the state. Give the role only when all instances run a newer version. Before a return to an older one, take the role away and end those suspensions with `posel resume`, which removes them at once. One that has run out by itself stays stored until the next change of any suspension, so make one and end it.
 
 ## Several instances
 

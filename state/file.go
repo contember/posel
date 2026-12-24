@@ -283,6 +283,15 @@ func (s *File) Suspend(_ context.Context, x core.Suspension, revision int) error
 		if active, err := readNumber(b.Tx().Bucket(bMeta).Get(kActive)); err != nil || active != int64(revision) {
 			return cmp.Or(err, ErrConflict)
 		}
+		stated := 0
+		err := eachSuspension(b, func(other core.Suspension) {
+			if other.Stated != nil {
+				stated++
+			}
+		})
+		if err = cmp.Or(err, roomFor(x, stated)); err != nil {
+			return err
+		}
 		return putJSON(b, []byte(x.ID), x)
 	})
 }

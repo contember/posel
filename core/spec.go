@@ -111,6 +111,9 @@ func (s *Spec) checked() (*Spec, error) {
 
 var idPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+// IsID says whether a spec could name something so.
+func IsID(name string) bool { return idPattern.MatchString(name) }
+
 func (s *Spec) check() error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }

@@ -52,6 +52,8 @@ func TestApplicationStatesWhoAsks(t *testing.T) {
 	if i.stopped(t, "shop") {
 		t.Error("a refused request stopped something")
 	}
+	_, err = i.suspendAs(t.Context(), strings.Repeat("&", 100), applicationSuspendRequest{Reason: "incident", Stated: acting}, "page")
+	i.want(t, err, http.StatusBadRequest)
 	_, err = i.suspendAs(t.Context(), "shopp", applicationSuspendRequest{Reason: "incident", Stated: acting}, "page")
 	i.want(t, err, http.StatusNotFound)
 	if r := i.lastAudit(t); r.Result != "unknown" || r.Stated == nil || *r.Stated != *acting {
@@ -88,27 +90,38 @@ func TestApplicationEndsOnlyItsOwn(t *testing.T) {
 	}
 }
 
-func TestApplicationCannotFillTheState(t *testing.T) {
+// A program in wrong hands sends many requests. None of them stands in line before a person's stop, and what they leave
+// is bounded for all applications together.
+func TestApplicationsLeaveRoomForPeople(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db")).withShop(t)
 	ask := func(by string) error {
 		_, err := i.suspendAs(t.Context(), "shop", applicationSuspendRequest{Reason: "incident", Stated: acting}, by)
 		return err
 	}
-	for range maxHeld {
-		if err := ask("page"); err != nil {
+	for n := range state.MaxStated {
+		if err := ask([]string{"page", "other"}[n%2]); err != nil {
 			t.Fatal(err)
 		}
 	}
 	i.want(t, ask("page"), http.StatusConflict)
-	if r := i.lastAudit(t); r.Result != "conflict" {
+	if r := i.lastAudit(t); r.Result != "conflict" || r.Stated == nil {
 		t.Errorf("%+v", r)
 	}
-	if err := ask("other"); err != nil {
+	person, err := i.suspend(t.Context(), suspendRequest{Kind: "upstream", Target: "shop", Reason: "incident"}, "olga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One request of an application is under way.
+	i.acting.Lock()
+	defer i.acting.Unlock()
+	i.want(t, ask("other"), http.StatusTooManyRequests)
+	i.want(t, i.resumeAs(t.Context(), person.ID, acting, "page"), http.StatusTooManyRequests)
+	if err := i.resume(t.Context(), person.ID, "olga"); err != nil {
 		t.Error(err)
 	}
 }
 
-// forgetful stores a stop and loses the answer.
+// forgetful makes a change and loses the answer.
 type forgetful struct{ state.Store }
 
 func (f forgetful) Suspend(ctx context.Context, x core.Suspension, revision int) error {
@@ -118,13 +131,46 @@ func (f forgetful) Suspend(ctx context.Context, x core.Suspension, revision int)
 	return context.DeadlineExceeded
 }
 
+func (f forgetful) Resume(ctx context.Context, id, by string, stated *core.Stated) error {
+	if err := f.Store.Resume(ctx, id, by, stated); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
+// The alarm must know of a change that may have been made, and not of one that was never tried.
 func TestUncertainChangeIsAnnounced(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db")).withShop(t)
-	i.store = forgetful{i.store}
-	if _, err := i.suspendAs(t.Context(), "shop", applicationSuspendRequest{Reason: "incident", Stated: acting}, "page"); !errors.Is(err, context.DeadlineExceeded) {
+	good := i.store
+	ask := func() error {
+		_, err := i.suspendAs(t.Context(), "shop", applicationSuspendRequest{Reason: "incident", Stated: acting}, "page")
+		return err
+	}
+	i.store = &ailing{Store: good, active: context.DeadlineExceeded}
+	if err := ask(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	if logs := i.logs.String(); !strings.Contains(logs, "an application changed a suspension") || !strings.Contains(logs, "result=unknown") {
+	if logs := i.logs.String(); strings.Contains(logs, "an application changed") {
 		t.Error(logs)
+	}
+	i.store = forgetful{good}
+	if err := ask(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	list, _, err := good.Suspensions(t.Context())
+	if err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	if err := i.resumeAs(t.Context(), list[0].ID, acting, "page"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"suspend", "resume"} {
+		found := false
+		for line := range strings.SplitSeq(i.logs.String(), "\n") {
+			found = found || strings.Contains(line, "an application changed a suspension") && strings.Contains(line, "action="+action) && strings.Contains(line, "result=unknown")
+		}
+		if !found {
+			t.Errorf("%s is not announced:\n%s", action, i.logs)
+		}
 	}
 }

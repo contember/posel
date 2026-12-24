@@ -40,6 +40,8 @@ type Controller struct {
 
 	// changes makes check, store and activation of one change a single step.
 	changes sync.Mutex
+	// acting lets one application at a time wait for changes, so a person's stop has at most one of them ahead.
+	acting sync.Mutex
 	// broken is the last revision that did not run here.
 	broken int
 	// patience bounds how long one change or one look at the store may keep the others waiting, remind is how often an
@@ -414,7 +416,7 @@ func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (
 	}
 	ctx, end := c.begin(ctx)
 	defer end()
-	if err := c.storeStop(ctx, x); err != nil {
+	if _, err := c.storeStop(ctx, x); err != nil {
 		return nil, err
 	}
 	return x, c.publish(ctx)
@@ -425,15 +427,17 @@ func stopRecord(x *suspended, result string) state.AuditRecord {
 	return state.AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target, Result: result, Reason: x.Reason, Stated: x.Stated}
 }
 
-// storeStop does it anew when another instance has replaced the revision whose names the stop had learned.
-func (c *Controller) storeStop(ctx context.Context, x *suspended) error {
+// storeStop does it anew when another instance has replaced the revision whose names the stop had learned. When it fails
+// and `uncertain` is true, the state may hold the stop nevertheless.
+func (c *Controller) storeStop(ctx context.Context, x *suspended) (uncertain bool, err error) {
 	for {
 		revision, err := c.learn(ctx, x)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if err = c.store.Suspend(ctx, x.Suspension, revision); !errors.Is(err, state.ErrConflict) || ctx.Err() != nil {
-			return err
+		err = c.store.Suspend(ctx, x.Suspension, revision)
+		if conflict := errors.Is(err, state.ErrConflict); !conflict || ctx.Err() != nil {
+			return !conflict && !errors.Is(err, state.ErrFull), err
 		}
 	}
 }

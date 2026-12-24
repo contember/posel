@@ -662,6 +662,61 @@ func suite(t *testing.T, open func(*testing.T) Store, die func(*testing.T, Store
 		}
 	})
 
+	t.Run("what an application states", func(t *testing.T) {
+		s := open(t)
+		spec, err := core.ParseSpec([]byte("apiVersion: posel/v1"))
+		is(t, "spec", err, nil)
+		statement := func(operation string) *core.Stated {
+			return &core.Stated{Operation: operation, Operator: core.StatedOperator{ID: "u-" + operation, Name: "Alice"}}
+		}
+		x := core.Suspension{ID: "x", Kind: "upstream", Target: "shop", By: "page", Forms: []core.Form{{Name: "shop"}}, Stated: statement("1")}
+		is(t, "suspend", s.Suspend(ctx, x, 0), nil)
+		list, version, err := s.Suspensions(ctx)
+		if is(t, "suspensions", err, nil); len(list) != 1 || list[0].Stated == nil || *list[0].Stated != *x.Stated {
+			t.Fatalf("%+v", list)
+		}
+		list[0].Forms = append(list[0].Forms, core.Form{Name: "store"})
+		_, err = s.Put(ctx, Change{Spec: spec, Suspensions: list, Version: version, By: "alice"})
+		is(t, "put", err, nil)
+		if list, _, err = s.Suspensions(ctx); err != nil || len(list) != 1 || list[0].Stated == nil || *list[0].Stated != *x.Stated {
+			t.Fatalf("after an apply: %+v %v", list, err)
+		}
+		is(t, "resume", s.Resume(ctx, "x", "page", statement("2")), nil)
+		log, err := s.AuditLog(ctx, Page{Limit: 3})
+		if is(t, "audit", err, nil); len(log) != 3 || log[0].Stated == nil || *log[0].Stated != *statement("2") || log[1].Stated != nil || log[2].Stated == nil || *log[2].Stated != *x.Stated {
+			t.Errorf("%+v", log)
+		}
+	})
+
+	t.Run("applications at once leave room", func(t *testing.T) {
+		s := open(t)
+		stop := func(id string, stated *core.Stated) error {
+			return s.Suspend(ctx, core.Suspension{ID: id, Kind: "upstream", Target: "shop", By: "page", Forms: []core.Form{{Name: "shop"}}, Stated: stated}, 0)
+		}
+		for n := range MaxStated - 1 {
+			is(t, "suspend", stop(fmt.Sprint(n), &core.Stated{Operation: "op"}), nil)
+		}
+		var wg sync.WaitGroup
+		var made, full atomic.Int32
+		for n := range 6 {
+			wg.Go(func() {
+				switch err := stop(fmt.Sprint("late", n), &core.Stated{Operation: "op"}); {
+				case err == nil:
+					made.Add(1)
+				case errors.Is(err, ErrFull):
+					full.Add(1)
+				default:
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if made.Load() != 1 || full.Load() != 5 {
+			t.Errorf("%d made, %d refused", made.Load(), full.Load())
+		}
+		is(t, "a person's", stop("person", nil), nil)
+	})
+
 	t.Run("suspensions that go with a revision", func(t *testing.T) {
 		s := open(t)
 		spec, err := core.ParseSpec([]byte("apiVersion: posel/v1"))

@@ -6,19 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/contember/posel/core"
 	"github.com/contember/posel/state"
 )
 
-const (
-	// maxStated keeps each text an application states small beside the record it goes into.
-	maxStated = 200
-	// maxHeld bounds the suspensions of one application. All of them are one record of the state, and an application that
-	// filled it would keep people from stopping anything.
-	maxHeld = 20
-)
+// maxStated keeps each text an application states small beside the record it goes into.
+const maxStated = 200
 
 type applicationSuspendRequest struct {
 	Reason  string        `json:"reason"`
@@ -35,12 +29,21 @@ func checkStated(s *core.Stated) error {
 	if s == nil {
 		return &problem{http.StatusBadRequest, "stated is required: operation, operator.id and operator.name"}
 	}
-	for name, text := range map[string]string{"operation": s.Operation, "operator.id": s.Operator.ID, "operator.name": s.Operator.Name} {
-		if strings.TrimSpace(text) == "" || len(text) > maxStated || !utf8.ValidString(text) {
-			return &problem{http.StatusBadRequest, fmt.Sprintf("stated.%s is required and may have %d bytes", name, maxStated)}
+	for _, x := range []struct{ name, text string }{{"operation", s.Operation}, {"operator.id", s.Operator.ID}, {"operator.name", s.Operator.Name}} {
+		if strings.TrimSpace(x.text) == "" || len(x.text) > maxStated {
+			return &problem{http.StatusBadRequest, fmt.Sprintf("stated.%s is required and may have %d bytes", x.name, maxStated)}
 		}
 	}
 	return nil
+}
+
+// act is begin for an application. Many requests of a program in wrong hands must not stand in line before a person's.
+func (c *Controller) act(ctx context.Context) (_ context.Context, end func(), _ error) {
+	if !c.acting.TryLock() {
+		return nil, nil, &problem{http.StatusTooManyRequests, "another change by an application is being made; nothing was changed"}
+	}
+	ctx, end = c.begin(ctx)
+	return ctx, func() { end(); c.acting.Unlock() }, nil
 }
 
 // suspendAs stops a whole upstream for an application, which states the person it acts for.
@@ -48,27 +51,28 @@ func (c *Controller) suspendAs(ctx context.Context, upstream string, q applicati
 	if err := checkStated(q.Stated); err != nil {
 		return nil, err
 	}
+	// Without a readable spec any name is taken, and a long one would fill the state.
+	if !core.IsID(upstream) {
+		return nil, &problem{http.StatusBadRequest, "this cannot be the name of an upstream"}
+	}
 	x, err := newStop(suspendRequest{Kind: "upstream", Target: upstream, Reason: q.Reason, Expires: q.Expires}, by, q.Stated)
 	if err != nil {
 		return nil, err
 	}
-	ctx, end := c.begin(ctx)
-	defer end()
-	list, _, err := c.store.Suspensions(ctx)
+	ctx, end, err := c.act(ctx)
 	if err != nil {
 		return nil, err
 	}
-	held := 0
-	for _, other := range list {
-		if other.Stated != nil && other.By == by {
-			held++
-		}
+	defer end()
+	uncertain, err := c.storeStop(ctx, x)
+	switch {
+	case errors.Is(err, state.ErrFull):
+		return nil, c.reject(ctx, stopRecord(x, "conflict"), http.StatusConflict, err.Error()+"; nothing was stopped")
+	case err == nil:
+		c.announce("suspend", x.Suspension, by, "ok")
+	case uncertain:
+		c.announce("suspend", x.Suspension, by, "unknown")
 	}
-	if held >= maxHeld {
-		return nil, c.reject(ctx, stopRecord(x, "conflict"), http.StatusConflict, fmt.Sprintf("this application holds %d suspensions, no more are possible", held))
-	}
-	err = c.storeStop(ctx, x)
-	c.announce("suspend", x.Suspension, by, q.Stated, err)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +84,10 @@ func (c *Controller) resumeAs(ctx context.Context, id string, stated *core.State
 	if err := checkStated(stated); err != nil {
 		return err
 	}
-	ctx, end := c.begin(ctx)
+	ctx, end, err := c.act(ctx)
+	if err != nil {
+		return err
+	}
 	defer end()
 	list, _, err := c.store.Suspensions(ctx)
 	if err != nil {
@@ -94,26 +101,21 @@ func (c *Controller) resumeAs(ctx context.Context, id string, stated *core.State
 			record := state.AuditRecord{Actor: by, Action: "resume", Target: id, Result: "forbidden", Stated: stated}
 			return c.reject(ctx, record, http.StatusForbidden, "an application can end only its own suspensions")
 		}
-		err := c.endStop(ctx, id, by, stated)
-		c.announce("resume", x, by, stated, err)
-		if err != nil {
+		switch err := c.endStop(ctx, id, by, stated); {
+		case errors.Is(err, errNoSuspension):
+			return err
+		case err != nil:
+			c.announce("resume", x, by, "unknown")
 			return err
 		}
+		c.announce("resume", x, by, "ok")
 		return c.publish(ctx)
 	}
 	return errNoSuspension
 }
 
-// announce tells the log about a change by an application, for an alarm that the application cannot reach. A change whose
-// fate is not known is there too. What the application states stays in the audit.
-func (c *Controller) announce(action string, x core.Suspension, by string, stated *core.Stated, err error) {
-	result := "ok"
-	var p *problem
-	switch {
-	case errors.As(err, &p):
-		return
-	case err != nil:
-		result = "unknown"
-	}
-	c.log.Warn("an application changed a suspension", "action", action, "target", x.Kind+"/"+x.Target, "suspension", x.ID, "actor", by, "result", result)
+// announce tells the log about a change by an application, for an alarm that the application cannot reach. The result is
+// `unknown` when the state may hold the change. What the application states stays in the audit.
+func (c *Controller) announce(action string, x core.Suspension, by, result string) {
+	c.log.Warn("an application changed a suspension", "action", action, "target", x.Kind+"/"+x.Target, "suspension", x.ID, "expires", x.Expires, "actor", by, "result", result)
 }

@@ -2,11 +2,16 @@ package e2e
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
 
-const stated = `"stated": {"operation": "op-17", "operator": {"id": "u-1", "name": "Alice Example"}}`
+func stated(operation, operator string) string {
+	return `"stated": {"operation": "` + operation + `", "operator": {"id": "u-` + operation + `", "name": "` + operator + `"}}`
+}
 
 // An application with the role stops a whole upstream for a person it names, and ends that stop alone. The audit keeps
 // what is proven apart from what is stated, and each change is in the log for an alarm.
@@ -26,7 +31,7 @@ func TestSuspensionByApplication(t *testing.T) {
 		return answer
 	}
 	var made struct{ ID string }
-	if err := json.Unmarshal([]byte(ask(200, "/v1/integrations/shop/suspend", `{"reason": "vendor outage", "for": "1h", `+stated+`}`)), &made); err != nil || made.ID == "" {
+	if err := json.Unmarshal([]byte(ask(200, "/v1/integrations/shop/suspend", `{"reason": "vendor outage", "for": "1h", `+stated("op-1", "Alice Example")+`}`)), &made); err != nil || made.ID == "" {
 		t.Fatal(made, err)
 	}
 	p.get(shopHost, "/orders/1").refused(t, "suspended")
@@ -36,9 +41,9 @@ func TestSuspensionByApplication(t *testing.T) {
 
 	// A person's stop holds against the application. A person can end the application's.
 	person := strings.TrimSpace(p.ok("operator", "pause", "--upstream", "shop", "--reason", "incident"))
-	ask(403, "/v1/suspensions/"+person+"/resume", "{"+stated+"}")
-	ask(200, "/v1/suspensions/"+made.ID+"/resume", "{"+stated+"}")
-	ask(404, "/v1/suspensions/"+made.ID+"/resume", "{"+stated+"}")
+	ask(403, "/v1/suspensions/"+person+"/resume", "{"+stated("op-2", "Bob Example")+"}")
+	ask(200, "/v1/suspensions/"+made.ID+"/resume", "{"+stated("op-3", "Carol Example")+"}")
+	ask(404, "/v1/suspensions/"+made.ID+"/resume", "{"+stated("op-4", "Dan Example")+"}")
 	p.get(shopHost, "/orders/1").refused(t, "suspended")
 	if i := p.integrations().of(t, "shop"); len(i.Suspensions) != 1 || i.Suspensions[0].Stated != nil {
 		t.Errorf("%+v", i)
@@ -55,9 +60,24 @@ func TestSuspensionByApplication(t *testing.T) {
 		t.Errorf("%d %s", status, answer)
 	}
 
-	audit := p.ok("auditor", "audit")
-	if strings.Count(audit, `"name": "Alice Example"`) != 3 || strings.Count(audit, `"operation": "op-17"`) != 3 {
-		t.Errorf("the audit:\n%s", audit)
+	var audit []struct {
+		Actor, Action, Result string
+		Stated                *struct {
+			Operation string
+			Operator  struct{ Name string }
+		}
+	}
+	if err := json.Unmarshal([]byte(p.ok("auditor", "audit")), &audit); err != nil {
+		t.Fatal(err)
+	}
+	var told []string
+	for _, r := range audit {
+		if r.Stated != nil {
+			told = append(told, strings.Join([]string{r.Actor, r.Action, r.Result, r.Stated.Operation, r.Stated.Operator.Name}, "|"))
+		}
+	}
+	if want := []string{rolePage + "|resume|ok|op-3|Carol Example", rolePage + "|resume|forbidden|op-2|Bob Example", rolePage + "|suspend|ok|op-1|Alice Example"}; !slices.Equal(told, want) {
+		t.Errorf("the audit:\n%s", strings.Join(told, "\n"))
 	}
 	changes := func() (out []string) {
 		for line := range strings.SplitSeq(p.log.String(), "\n") {
@@ -76,8 +96,21 @@ func TestSuspensionByApplication(t *testing.T) {
 	}
 
 	// It holds over a restart, also when the application may no longer change it.
-	ask(200, "/v1/integrations/shop/suspend", `{"reason": "vendor outage", "for": "1h", `+stated+`}`)
+	ask(200, "/v1/integrations/shop/suspend", `{"reason": "vendor outage", "for": "1h", `+stated("op-5", "Alice Example")+`}`)
 	p.stop()
 	p = w.controller(options{addr: p.addr, manage: p.manage, more: strings.Replace(callers, ", suspender", "", 1)})
 	p.get(shopHost, "/orders/1").refused(t, "suspended")
+	p.stop()
+
+	// Without its warnings nobody would learn of the changes.
+	o := options{name: "silent", addr: "127.0.0.1:0", more: callers}
+	w.managed(&o)
+	path := w.bootstrap(&o)
+	quiet := string(must(os.ReadFile(path))) + "\nlogLevel: ERROR\n"
+	if err := os.WriteFile(path, []byte(quiet), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(program, "check", "--config", path).CombinedOutput(); err == nil || !strings.Contains(string(out), "logLevel must let warnings through") {
+		t.Errorf("%v %s", err, out)
+	}
 }

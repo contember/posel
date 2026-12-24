@@ -552,7 +552,14 @@ func (s *Dynamo) Suspend(ctx context.Context, x core.Suspension, revision int) e
 	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason, Stated: x.Stated}
 	return retry(ctx, func() error {
 		change, _, err := s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
-			return append(without(list, x.ID), x), nil
+			list = without(list, x.ID)
+			stated := 0
+			for _, other := range list {
+				if other.Stated != nil {
+					stated++
+				}
+			}
+			return append(list, x), roomFor(x, stated)
 		})
 		if err != nil {
 			return err
