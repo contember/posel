@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	"github.com/contember/posel/core"
+	"github.com/contember/posel/manage"
 	"github.com/contember/posel/state"
 )
 
@@ -55,7 +57,7 @@ type Management struct {
 	// Identity lets applications in by a token, such as {module: token, …}. Its audience must not be that of the calls:
 	// otherwise whoever may call a vendor holds a proof for this port too.
 	Identity json.RawMessage `json:"identity,omitempty"`
-	// Callers maps a token's subject to its roles. An application can only be a viewer.
+	// Callers maps a token's subject to its roles. An application can only be a viewer and a suspender.
 	Callers map[string][]string `json:"callers,omitempty"`
 }
 
@@ -119,6 +121,13 @@ func (b *Bootstrap) check() error {
 	}
 	if m != nil && (m.Identity == nil) != (len(m.Callers) == 0) {
 		return errors.New("management: identity and callers belong together")
+	}
+	if m != nil && b.LogLevel > slog.LevelWarn {
+		for _, who := range core.SortedKeys(m.Callers) {
+			if slices.Contains(m.Callers[who], manage.Suspender) {
+				return fmt.Errorf("management: %s is a suspender, so logLevel must let warnings through: they tell of its changes", who)
+			}
+		}
 	}
 	if m != nil {
 		if err := m.State.check(); err != nil {

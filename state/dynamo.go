@@ -549,10 +549,17 @@ func (s *Dynamo) changeSuspensions(ctx context.Context, change func([]core.Suspe
 }
 
 func (s *Dynamo) Suspend(ctx context.Context, x core.Suspension, revision int) error {
-	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason}
+	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason, Stated: x.Stated}
 	return retry(ctx, func() error {
 		change, _, err := s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
-			return append(without(list, x.ID), x), nil
+			list = without(list, x.ID)
+			stated := 0
+			for _, other := range list {
+				if other.Stated != nil {
+					stated++
+				}
+			}
+			return append(list, x), roomFor(x, stated)
 		})
 		if err != nil {
 			return err
@@ -561,7 +568,7 @@ func (s *Dynamo) Suspend(ctx context.Context, x core.Suspension, revision int) e
 	})
 }
 
-func (s *Dynamo) Resume(ctx context.Context, id, by string) error {
+func (s *Dynamo) Resume(ctx context.Context, id, by string, stated *core.Stated) error {
 	return retry(ctx, func() error {
 		change, _, err := s.changeSuspensions(ctx, func(list []core.Suspension) ([]core.Suspension, error) {
 			had := len(list)
@@ -573,7 +580,7 @@ func (s *Dynamo) Resume(ctx context.Context, id, by string) error {
 		if err != nil {
 			return err
 		}
-		return s.audited(ctx, AuditRecord{Actor: by, Action: "resume", Target: id, Result: "ok"}, change)
+		return s.audited(ctx, AuditRecord{Actor: by, Action: "resume", Target: id, Result: "ok", Stated: stated}, change)
 	})
 }
 

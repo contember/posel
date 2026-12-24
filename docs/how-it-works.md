@@ -62,7 +62,7 @@ The server's own certificate comes from the same stores, and each new connection
 
 ## Management
 
-Management has its own port and lets in client certificates of its CA, and applications by a token, [below](#the-state-of-all-integrations). The certificate is checked again for every request, as no connection is kept. The bootstrap gives roles to the URI in the certificate: `viewer`, `operator` (suspensions, refresh), `deployer` (specs) and `auditor`.
+Management has its own port and lets in client certificates of its CA, and applications by a token, [below](#the-state-of-all-integrations). The certificate is checked again for every request, as no connection is kept. The bootstrap gives roles to the URI in the certificate: `viewer`, `operator` (suspensions, refresh), `deployer` (specs) and `auditor`. Applications have the roles `viewer` and `suspender`.
 
 Revisions, suspensions, the audit and the totals of daily limits are in one place, the `state`. It is a file for one instance, or a DynamoDB table for several.
 
@@ -87,7 +87,7 @@ Revisions, suspensions, the audit and the totals of daily limits are in one plac
   "integrations": [{
     "upstream": "shop", "origin": "https://shop.example.com",
     "state": "partly-suspended",
-    "suspensions": [{"id": "k3v…", "kind": "grant", "target": "refund", "reason": "incident", "by": "spiffe://example.org/people/alice", "at": "2026-03-01T09:40:00Z", "expires": null}],
+    "suspensions": [{"id": "k3v…", "kind": "grant", "target": "refund", "reason": "incident", "by": "spiffe://example.org/people/alice", "at": "2026-03-01T09:40:00Z", "expires": null, "stated": null}],
     "credentials": "ok", "credentialExpires": null,
     "calls": {
       "since": "2026-03-01T09:05:00Z", "answered": 120, "vendorErrors": 3, "refused": 1, "notSent": 0, "maybeSent": 1,
@@ -102,7 +102,7 @@ Revisions, suspensions, the audit and the totals of daily limits are in one plac
 }
 ```
 
-- `state` is `suspended` when no grant lets a call through, `partly-suspended` when only some do, otherwise `open`, also when no grant uses the upstream. A suspended principal counts at every upstream it has a grant for. `suspensions` lists each stop that has a part in it.
+- `state` is `suspended` when no grant lets a call through, `partly-suspended` when only some do, otherwise `open`, also when no grant uses the upstream. A suspended principal counts at every upstream it has a grant for. `suspensions` lists each stop that has a part in it. `stated` is what an application said when it made one, [below](#suspensions-by-an-application).
 - `credentials` says whether the secrets can be read, not whether the vendor takes them. It is `ok`, `stale` when the last value still holds and cannot be read again, or `missing`: then no call is sent. It is what the asked instance has. A secret that can be read and not used, such as a key with a line end inside or a wrong password, is `ok` here; `notSent`, `vendorErrors` and `lastFailure` show it. `credentialExpires` is always null so far.
 - `calls` covers about the last hour. The counts are of the instances that live now, and all of these have counted from `since` on: a restart starts one anew, and with `state` in a file there is one. `vendorErrors` are those of the answered that came with the status 400 or higher; a lookup that finds nothing is there too. `lastAnswered` and `lastFailure` may be older than the hour, up to the last restart. `call` finds the failure in the log. A call without a valid proof of who sends it counts as `refused` and is not shown as `lastFailure`, as anybody who reaches the port can make one. A call for an unknown host belongs to no upstream and is only in the log.
 - `daily` is null for a grant without a limit. `totals` has one line for each `by` that took something on that day. Grants with the same limit for several callers, or with one shared `total`, show the same total and the same `unknown`. `unknown` counts the calls of `day` that somebody must look up at the vendor, and `previous` those of the day before. For older days ask `posel limits`. The numbers may be 5 seconds old, as all who ask share one reading of the day.
@@ -117,10 +117,37 @@ management:
 ```
 
 - Give it an `audience` of its own. With the one for calls, a token on its way to a vendor would open this port too.
-- An application can only be a `viewer`. The API records who made a change, and a token names a program and not a person.
+- An application can be a `viewer` and a `suspender`, [below](#suspensions-by-an-application). It cannot have the other roles: the API records who made a change, and a token names a program and not a person.
 - A viewer reads the spec, the suspensions and the values that `by` and `once` keep as well. Everything that runs under the role can ask for the token, so give the role to nothing that must not read them.
 - With `identity` set, a connection without a certificate gets as far as the check of its token. Without it the TLS handshake refuses it.
 - Each request reads the state, and with daily limits also the day's operations. Ask every ten seconds at most and keep the answer for all who look. A reading of a day takes as many reads from the table as the day has operations, at most one reading at a time and one in 5 seconds for each instance and day. One answer reads each day once, so with a slow table or many operations it takes the time of two such readings, and its numbers can be as old as that.
+
+## Suspensions by an application
+
+An application whose operators should stop an integration without a certificate gets the role `suspender` beside `viewer`:
+
+```yaml
+  callers: {"arn:aws:iam::123456789012:role/app-web": [viewer, suspender]}
+```
+
+```
+POST /v1/integrations/shop/suspend
+{"reason": "vendor outage", "for": "2h", "stated": {"operation": "7d0c…", "operator": {"id": "u-17", "name": "Alice Example"}}}
+
+POST /v1/suspensions/k3v…/resume
+{"stated": {"operation": "91fe…", "operator": {"id": "u-17", "name": "Alice Example"}}}
+```
+
+- It stops a whole upstream, for a time or, without `for`, until it is ended. It cannot stop a principal or a single grant.
+- It ends only the suspensions that the same application made. One that a person made with a certificate stays, so a program in wrong hands cannot lift a stop against it. A person who wants a stop to hold makes their own, also when the application has stopped the upstream already. An operator can end any.
+- `stated` is required, each text with up to 200 bytes. `operation` is the application's own number of the change: with it, its records can be compared with the audit.
+- **The operator's name is stated by the application, not proven.** The audit has the proven application as `actor` and the rest under `stated`. Whoever controls the application can suspend, end its suspensions and state any name.
+- Each change is a line in the log, `an application changed a suspension`, with `action`, `target`, `suspension`, `expires`, `actor` and `result`. `result` is `unknown` when the state did not answer and the change may have been made. The line has no reason and no operator. Set an alarm on it, in a place the application cannot reach. A `logLevel` that would hide it is refused at the start. A process that dies right after a change leaves it in the audit alone.
+- A suspension that reaches its end lifts itself without a line of its own.
+- All applications together can hold 20 suspensions; one more is refused with the status 409. All suspensions are one record of the state, and it must have room for those of people.
+- Each instance handles one change by an application at a time, or one request that it refuses for a missing role, as that is written to the audit too. Another one meanwhile gets the status 429, changes nothing and leaves no record. So a person's stop has about one of them ahead in each instance, and may be made anew when another instance was faster.
+- When the answer does not come, the suspension may be in force. Ask for the state before you repeat it; a repeated one is a second suspension.
+- v0.3.0 and older do not start with a suspension made by an application in the state. Give the role only when all instances run a newer version. Before a return to an older one, take the role away and end those suspensions with `posel resume`, which removes them at once. One that has run out by itself stays stored until the next change of any suspension, so make one and end it.
 
 ## Several instances
 
