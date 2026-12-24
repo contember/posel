@@ -253,7 +253,7 @@ Of `multipart` Posel takes one spelling, that of the common clients:
 
 - The boundary has letters, digits, `.`, `_` and `-` only. It stands nowhere but between the parts, there is no text before the first part or after the last one, and lines end with CR LF.
 - A part has `Content-Disposition: form-data` with the name and the file name in quotes. A file has a `Content-Type` too, and a value has none, as some servers take a value with a type for a file. Any other header, `filename*` included, is refused.
-- The name of a part has no dot. A file name has no slash, backslash, semicolon or quote, neither as `%22` nor as `&#34;`.
+- The name of a part has no dot. A file has a name that is not empty: Bun sends an unnamed `Blob` with an empty one, which is refused. The name has no slash, backslash, semicolon or quote, neither as `%22` nor as `&#34;`.
 - At most 1,000 parts. A value is text in UTF-8.
 
 `explain` takes a body as text, so it cannot judge a file.
