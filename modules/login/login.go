@@ -1,4 +1,4 @@
-// Package login trades a user name and a password for a short-lived access token and sends that as a bearer.
+// Package login trades a long-lived credential for a short-lived access token and sends that as a bearer.
 package login
 
 import (
@@ -44,17 +44,21 @@ func orDefault(value *string, name string) {
 	}
 }
 
+func checkEndpoint(app *core.App, address string) error {
+	u, err := core.ParseEndpoint(address)
+	if err != nil {
+		return err
+	}
+	return app.Network.CheckOrigin(u.Scheme + "://" + u.Host)
+}
+
 func (l *Login) Provision(ctx *core.Context) error {
 	l.app = ctx.App
 	orDefault(&l.UsernameField, "username")
 	orDefault(&l.PasswordField, "password")
 	orDefault(&l.TokenField, "access_token")
 	orDefault(&l.ExpiresField, "expires_in")
-	u, err := core.ParseEndpoint(l.URL)
-	if err != nil {
-		return err
-	}
-	if err := l.app.Network.CheckOrigin(u.Scheme + "://" + u.Host); err != nil {
+	if err := checkEndpoint(l.app, l.URL); err != nil {
 		return err
 	}
 	if l.Lifetime < 0 {
@@ -92,7 +96,11 @@ func (l *Login) Apply(ctx context.Context, call *core.Call) error {
 
 // Rejected forgets the token the vendor no longer takes.
 func (l *Login) Rejected(call *core.Call) {
-	l.app.Tokens.Drop(strings.TrimPrefix(call.Header.Get("Authorization"), "Bearer "))
+	dropBearer(l.app, call)
+}
+
+func dropBearer(app *core.App, call *core.Call) {
+	app.Tokens.Drop(strings.TrimPrefix(call.Header.Get("Authorization"), "Bearer "))
 }
 
 // key holds the credentials too, so a changed password never uses a token of the old one.
@@ -106,20 +114,30 @@ var bearer = regexp.MustCompile(`\A[A-Za-z0-9._~+/-]+=*\z`)
 // maxLifetime is above any lifetime a vendor would mean.
 const maxLifetime = 10 * 365 * 24 * time.Hour
 
-// exchange logs in. Whatever goes wrong here, the vendor has not seen the caller's operation. The text of a refusal is
-// dropped: it may repeat the password.
 func (l *Login) exchange(ctx context.Context, values []string) (core.Token, error) {
 	body, err := json.Marshal(map[string]string{l.UsernameField: values[0], l.PasswordField: values[1]})
 	if err != nil {
 		return core.Token{}, core.FailBeforeSend("login-request")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.URL, bytes.NewReader(body))
+	return trade(ctx, l.app, l.URL, "application/json", body, answerShape{l.TokenField, l.ExpiresField, time.Duration(l.Lifetime)})
+}
+
+// answerShape says where the token and its life in seconds are. The lifetime is used when the answer states none.
+type answerShape struct {
+	token, expires string
+	lifetime       time.Duration
+}
+
+// trade asks for a token. Whatever goes wrong here, the vendor has not seen the caller's operation. The text of a
+// refusal is dropped: it may repeat the credential.
+func trade(ctx context.Context, app *core.App, address, contentType string, body []byte, shape answerShape) (core.Token, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(body))
 	if err != nil {
 		return core.Token{}, core.FailBeforeSend("login-request")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
-	res, err := l.app.Do(req)
+	res, err := app.Do(req)
 	if err != nil {
 		return core.Token{}, core.FailBeforeSend("login-unreachable")
 	}
@@ -133,11 +151,11 @@ func (l *Login) exchange(ctx context.Context, values []string) (core.Token, erro
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	var answer map[string]json.RawMessage
 	var token string
-	if err != nil || json.Unmarshal(raw, &answer) != nil || json.Unmarshal(answer[l.TokenField], &token) != nil || !bearer.MatchString(token) {
+	if err != nil || json.Unmarshal(raw, &answer) != nil || json.Unmarshal(answer[shape.token], &token) != nil || !bearer.MatchString(token) {
 		return core.Token{}, core.FailBeforeSend("login-answer")
 	}
-	lifetime := time.Duration(l.Lifetime)
-	if stated := answer[l.ExpiresField]; stated != nil && string(stated) != "null" {
+	lifetime := shape.lifetime
+	if stated := answer[shape.expires]; stated != nil && string(stated) != "null" {
 		var seconds float64
 		if json.Unmarshal(stated, &seconds) != nil || seconds <= 0 || seconds > maxLifetime.Seconds() {
 			return core.Token{}, core.FailBeforeSend("login-answer")
