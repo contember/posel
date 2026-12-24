@@ -2,9 +2,12 @@ package manage
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,9 +129,13 @@ func TestApplicationsLeaveRoomForPeople(t *testing.T) {
 func TestForbiddenRequestsOfApplicationsLeaveRoomForPeople(t *testing.T) {
 	i := newInstance(t, filepath.Join(t.TempDir(), "state.db")).withShop(t)
 	i.identity, i.callers = anyone{}, map[string][]string{"web": {Suspender}}
-	ask := func() int {
+	ask := func(person ...*url.URL) int {
 		w := httptest.NewRecorder()
-		i.Handler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/suspensions", strings.NewReader("{}")))
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/suspensions", strings.NewReader("{}"))
+		if len(person) > 0 {
+			r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{}}, PeerCertificates: []*x509.Certificate{{URIs: person}}}
+		}
+		i.Handler().ServeHTTP(w, r)
 		return w.Code
 	}
 	for range 2 {
@@ -146,6 +153,13 @@ func TestForbiddenRequestsOfApplicationsLeaveRoomForPeople(t *testing.T) {
 		t.Error(status)
 	}
 	if r := i.lastAudit(t); r.Seq != before.Seq {
+		t.Errorf("%+v", r)
+	}
+	// A person's refusal does not wait for them and is not lost.
+	if status := ask(&url.URL{Scheme: "spiffe", Host: "example.org", Path: "/people/vera"}); status != http.StatusForbidden {
+		t.Error(status)
+	}
+	if r := i.lastAudit(t); r.Actor != "spiffe://example.org/people/vera" || r.Result != "forbidden" {
 		t.Errorf("%+v", r)
 	}
 }
