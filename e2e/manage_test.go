@@ -240,6 +240,7 @@ func TestPlanApplyRollbackExplain(t *testing.T) {
 			t.Errorf("explain %v: want %s\n%s", args, want, out)
 		}
 	}
+	p.fails("not text in UTF-8", "viewer", "explain", "--principal", "web", "--upstream", "shop", "--method", "POST", "--path", "/refunds", "--body", w.file("binary.json", "{\"amount\":\"\xff\"}"))
 	v.expect(t, n)
 
 	audit := p.ok("auditor", "audit")

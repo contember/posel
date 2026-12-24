@@ -256,7 +256,7 @@ Of `multipart` Posel takes one spelling, that of the common clients:
 - The name of a part has no dot. A file has a name that is not empty: Bun sends an unnamed `Blob` with an empty one, which is refused. The name has no slash, backslash, semicolon or quote, neither as `%22` nor as `&#34;`.
 - At most 1,000 parts. A value is text in UTF-8.
 
-`explain` takes a body as text, so it cannot judge a file.
+`explain` takes a body as text, so it cannot judge a file and refuses a body that is not UTF-8.
 
 A name that is both in the query and in the body is refused as `query-refused`, whatever is under it: some servers merge the two and let one win.
 

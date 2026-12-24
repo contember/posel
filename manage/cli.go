@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -255,6 +256,9 @@ func AddCommands(root *cobra.Command) {
 			raw, err := os.ReadFile(bodyFile)
 			if err != nil {
 				return err
+			}
+			if !utf8.Valid(raw) {
+				return fmt.Errorf("%s is not text in UTF-8, which explain cannot judge", bodyFile)
 			}
 			text := string(raw)
 			q.Body = &text
