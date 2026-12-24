@@ -106,7 +106,7 @@ func TestSuspensionByApplication(t *testing.T) {
 	o := options{name: "silent", addr: "127.0.0.1:0", more: callers}
 	w.managed(&o)
 	path := w.bootstrap(&o)
-	quiet := string(must(os.ReadFile(path))) + "\nlogLevel: ERROR\n"
+	quiet := strings.Replace(string(must(os.ReadFile(path))), "logLevel: DEBUG", "logLevel: ERROR", 1)
 	if err := os.WriteFile(path, []byte(quiet), 0o600); err != nil {
 		t.Fatal(err)
 	}
