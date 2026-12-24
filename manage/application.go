@@ -38,11 +38,11 @@ func checkStated(s *core.Stated) error {
 }
 
 // act is begin for an application. Many requests of a program in wrong hands must not stand in line before a person's.
-func (c *Controller) act(ctx context.Context) (_ context.Context, end func(), _ error) {
+func (c *Controller) act(ctx context.Context) (context.Context, func(), error) {
 	if !c.acting.TryLock() {
 		return nil, nil, &problem{http.StatusTooManyRequests, "another change by an application is being made; nothing was changed"}
 	}
-	ctx, end = c.begin(ctx)
+	ctx, end := c.begin(ctx)
 	return ctx, func() { end(); c.acting.Unlock() }, nil
 }
 
