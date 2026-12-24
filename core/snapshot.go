@@ -25,10 +25,13 @@ type Snapshot struct {
 
 	context   *Context
 	upstreams map[string]*builtUpstream
-	hosts     map[string]string
-	trusts    map[string]IdentitySource
-	owners    map[Identity]string
-	inUse     sync.WaitGroup
+	// formats and transports are of the grants that have their own.
+	formats    map[string]BodyFormat
+	transports map[string]*transport
+	hosts      map[string]string
+	trusts     map[string]IdentitySource
+	owners     map[Identity]string
+	inUse      sync.WaitGroup
 }
 
 type builtUpstream struct {
@@ -42,7 +45,7 @@ type builtUpstream struct {
 func (a *App) build(spec *Spec, checking bool) (*Snapshot, error) {
 	s := &Snapshot{
 		Spec: spec, context: &Context{App: a, Log: a.log, checking: checking},
-		upstreams: map[string]*builtUpstream{}, hosts: map[string]string{}, trusts: map[string]IdentitySource{}, owners: map[Identity]string{},
+		upstreams: map[string]*builtUpstream{}, formats: map[string]BodyFormat{}, transports: map[string]*transport{}, hosts: map[string]string{}, trusts: map[string]IdentitySource{}, owners: map[Identity]string{},
 	}
 	if err := s.load(); err != nil {
 		s.Close()
@@ -55,6 +58,9 @@ func (a *App) build(spec *Spec, checking bool) (*Snapshot, error) {
 func (s *Snapshot) Close() {
 	for _, u := range s.upstreams {
 		u.transport.close()
+	}
+	for _, t := range s.transports {
+		t.close()
 	}
 	s.context.close()
 }
@@ -91,14 +97,57 @@ func (s *Snapshot) load() error {
 	for _, name := range SortedKeys(s.Spec.Grants) {
 		g := s.Spec.Grants[name]
 		u := s.upstreams[g.Upstream]
-		if u == nil || u.format == nil {
+		if u == nil {
 			continue
 		}
-		if known := u.format.Operations(); g.Operation != "" && !slices.Contains(known, g.Operation) || g.Operation == "" && g.Fields != nil && known != nil {
+		if err := s.loadOwn(name, g, u); err != nil {
+			errs = append(errs, fmt.Errorf("grant %s: %w", name, err))
+			continue
+		}
+		format := s.format(u, name)
+		if format == nil {
+			continue
+		}
+		if known := format.Operations(); g.Operation != "" && !slices.Contains(known, g.Operation) || g.Operation == "" && g.Fields != nil && known != nil {
 			errs = append(errs, fmt.Errorf("grant %s: operation %q is not one of %v", name, g.Operation, known))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// loadOwn makes what the grant has in place of the upstream's. Its secrets count among those of the upstream.
+func (s *Snapshot) loadOwn(name string, g *Grant, u *builtUpstream) error {
+	if g.Body != nil {
+		format, err := load[BodyFormat](s.context, "body", g.Body)
+		if err != nil {
+			return err
+		}
+		s.formats[name] = format
+	}
+	if g.Auth != nil {
+		first := len(s.context.secrets)
+		t, err := newTransport(s.context, u.Upstream, g.Auth)
+		if err != nil {
+			return err
+		}
+		s.transports[name] = t
+		u.secrets = append(u.secrets, s.context.secrets[first:]...)
+	}
+	return nil
+}
+
+func (s *Snapshot) format(u *builtUpstream, grant string) BodyFormat {
+	if own := s.formats[grant]; own != nil {
+		return own
+	}
+	return u.format
+}
+
+func (s *Snapshot) transport(u *builtUpstream, grant string) *transport {
+	if own := s.transports[grant]; own != nil {
+		return own
+	}
+	return u.transport
 }
 
 func (b *builtUpstream) load(ctx *Context) (err error) {
@@ -108,8 +157,8 @@ func (b *builtUpstream) load(ctx *Context) (err error) {
 		}
 	}
 	first := len(ctx.secrets)
-	b.transport, err = newTransport(ctx, b.Upstream)
-	b.secrets = ctx.secrets[first:]
+	b.transport, err = newTransport(ctx, b.Upstream, b.Auth)
+	b.secrets = slices.Clone(ctx.secrets[first:])
 	return err
 }
 
@@ -210,17 +259,26 @@ func (s *Snapshot) judgeBody(names []string, u *builtUpstream, contentType strin
 		miss.Reason = "body-too-large"
 		return miss, nil
 	}
-	doc, err := u.format.Read(contentType, raw)
-	if err != nil {
-		return miss, nil
-	}
-	// Some servers merge the query with the body and let one win.
-	for _, p := range target.Query {
-		if doc.has(p.Name) {
-			return Verdict{Grant: names[0], Reason: "query-refused", Detail: p.Name}, nil
-		}
-	}
+	documents := map[BodyFormat]*Document{}
 	for _, name := range names {
+		format := s.format(u, name)
+		doc, seen := documents[format]
+		if !seen {
+			var err error
+			if doc, err = format.Read(contentType, raw); err != nil {
+				doc = nil
+			}
+			documents[format] = doc
+		}
+		if doc == nil {
+			continue
+		}
+		// Some servers merge the query with the body and let one win.
+		for _, p := range target.Query {
+			if doc.has(p.Name) {
+				return Verdict{Grant: name, Reason: "query-refused", Detail: p.Name}, nil
+			}
+		}
 		g := s.Spec.Grants[name]
 		if g.Operation != doc.Operation {
 			// A grant of the request's own operation says more about the refusal.
