@@ -14,8 +14,11 @@ import (
 
 type seenIntegration struct {
 	Upstream, Origin, State, Credentials string
-	Suspensions                          []struct{ Kind, Target, Reason, By string }
-	Calls                                struct {
+	Suspensions                          []struct {
+		Kind, Target, Reason, By string
+		Stated                   *struct{ Operator struct{ Name string } }
+	}
+	Calls struct {
 		Since                                               time.Time
 		Answered, VendorErrors, Refused, NotSent, MaybeSent int
 		LastAnswered                                        *time.Time
@@ -117,6 +120,29 @@ const (
 	rolePage       = "arn:aws:iam::123456789012:role/app-page"
 )
 
+// manageWith asks the management port as an application does.
+func (p *posel) manageWith(method, path, token, body string, cert *tls.Certificate) (int, string) {
+	pool := x509.NewCertPool()
+	pool.AddCert(p.w.servers.cert)
+	config := &tls.Config{RootCAs: pool, ServerName: "localhost"}
+	if cert != nil {
+		// Go would leave out one that the server does not ask for.
+		config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert, nil }
+	}
+	req := must(http.NewRequest(method, "https://"+p.manage+path, strings.NewReader(body)))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := (&http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer res.Body.Close()
+	answer := string(must(io.ReadAll(res.Body)))
+	p.w.saw(answer)
+	return res.StatusCode, answer
+}
+
 // An application reads the state with a token made for this port. It changes nothing, and a token for calls or of
 // somebody else opens nothing.
 func TestManagementByToken(t *testing.T) {
@@ -126,25 +152,7 @@ func TestManagementByToken(t *testing.T) {
 	p := w.controller(options{more: page})
 	p.apply(w.shopSpec(10, ""), 0)
 	ask := func(method, path, token string, cert *tls.Certificate) (int, string) {
-		pool := x509.NewCertPool()
-		pool.AddCert(w.servers.cert)
-		config := &tls.Config{RootCAs: pool, ServerName: "localhost"}
-		if cert != nil {
-			// Go would leave out one that the server does not ask for.
-			config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert, nil }
-		}
-		req := must(http.NewRequest(method, "https://"+p.manage+path, strings.NewReader("{}")))
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		res, err := (&http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}}).Do(req)
-		if err != nil {
-			return 0, err.Error()
-		}
-		defer res.Body.Close()
-		body := string(must(io.ReadAll(res.Body)))
-		w.saw(body)
-		return res.StatusCode, body
+		return p.manageWith(method, path, token, "{}", cert)
 	}
 	good := w.identityToken(claims{"aud": manageAudience, "sub": rolePage})
 	viewer := w.admins.issue(time.Hour, people+"viewer").pair()
@@ -164,6 +172,7 @@ func TestManagementByToken(t *testing.T) {
 		"expired":                     {"GET", read, w.identityToken(claims{"aud": manageAudience, "sub": rolePage, "exp": time.Now().Add(-time.Minute).Unix()}), nil, 401},
 		"a certificate of another CA": {"GET", read, good, &stranger, 0},
 		"a stop":                      {"POST", "/v1/suspensions", good, nil, 403},
+		"a stop as a suspender":       {"POST", "/v1/integrations/shop/suspend", good, nil, 403},
 		"a new spec":                  {"POST", "/v1/apply", good, nil, 403},
 		"the audit":                   {"GET", "/v1/audit", good, nil, 403},
 	} {
@@ -171,7 +180,7 @@ func TestManagementByToken(t *testing.T) {
 			t.Errorf("%s: %d %s, want %d", name, status, body, c.want)
 		}
 	}
-	if audit := p.ok("auditor", "audit"); strings.Count(audit, rolePage) != 3 || strings.Contains(audit, roleWeb) {
+	if audit := p.ok("auditor", "audit"); strings.Count(audit, rolePage) != 4 || strings.Contains(audit, roleWeb) {
 		t.Errorf("the audit:\n%s", audit)
 	}
 	p.stop()

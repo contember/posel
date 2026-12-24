@@ -53,6 +53,8 @@ type stop struct {
 	By      string     `json:"by"`
 	At      time.Time  `json:"at"`
 	Expires *time.Time `json:"expires"`
+	// Stated is null when a person made the suspension.
+	Stated *core.Stated `json:"stated"`
 }
 
 type calls struct {
@@ -132,7 +134,7 @@ func (c *Controller) integrations(ctx context.Context) (*overview, error) {
 		list := func(x core.Suspension) {
 			if !listed[x.ID] {
 				listed[x.ID] = true
-				i.Suspensions = append(i.Suspensions, stop{x.ID, x.Kind, x.Target, x.Reason, x.By, x.At, x.Expires})
+				i.Suspensions = append(i.Suspensions, stop{x.ID, x.Kind, x.Target, x.Reason, x.By, x.At, x.Expires, x.Stated})
 			}
 		}
 		for _, x := range stops {

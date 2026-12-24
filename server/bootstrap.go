@@ -55,7 +55,7 @@ type Management struct {
 	// Identity lets applications in by a token, such as {module: token, …}. Its audience must not be that of the calls:
 	// otherwise whoever may call a vendor holds a proof for this port too.
 	Identity json.RawMessage `json:"identity,omitempty"`
-	// Callers maps a token's subject to its roles. An application can only be a viewer.
+	// Callers maps a token's subject to its roles. An application can only be a viewer and a suspender.
 	Callers map[string][]string `json:"callers,omitempty"`
 }
 

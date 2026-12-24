@@ -582,8 +582,8 @@ func suite(t *testing.T, open func(*testing.T) Store, die func(*testing.T, Store
 			t.Errorf("%+v", list)
 		}
 		is(t, "judged after it", s.Reserve(ctx, refund("a", "1", 1), 100, version), nil)
-		is(t, "resume", s.Resume(ctx, "x", "bob"), nil)
-		is(t, "resume again", s.Resume(ctx, "x", "bob"), ErrNotFound)
+		is(t, "resume", s.Resume(ctx, "x", "bob", nil), nil)
+		is(t, "resume again", s.Resume(ctx, "x", "bob", nil), ErrNotFound)
 		is(t, "judged before the resume", s.Reserve(ctx, refund("b", "1", 1), 100, version), core.ErrSuspensionsChanged)
 	})
 
@@ -704,7 +704,7 @@ func suite(t *testing.T, open func(*testing.T) Store, die func(*testing.T, Store
 		if list, _, err := s.Suspensions(ctx); err != nil || len(list) != 0 {
 			t.Errorf("%d in force, %v", len(list), err)
 		}
-		is(t, "an ended one is dropped", s.Resume(ctx, "s000", "olga"), ErrNotFound)
+		is(t, "an ended one is dropped", s.Resume(ctx, "s000", "olga", nil), ErrNotFound)
 		var seen []uint64
 		for before := uint64(0); ; {
 			list, err := s.AuditLog(ctx, Page{Before: before, Limit: 100})

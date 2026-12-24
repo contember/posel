@@ -38,8 +38,8 @@ type Store interface {
 	Suspensions(ctx context.Context) ([]core.Suspension, int64, error)
 	// Suspend returns ErrConflict when another revision is active than the one whose names the suspension knows.
 	Suspend(ctx context.Context, s core.Suspension, revision int) error
-	// Resume returns ErrNotFound when there is no such suspension.
-	Resume(ctx context.Context, id, by string) error
+	// Resume returns ErrNotFound when there is no such suspension. Stated is nil when a person ends it.
+	Resume(ctx context.Context, id, by string, stated *core.Stated) error
 
 	// Limits lists a day's reservations and totals.
 	Limits(ctx context.Context, day string) (*Limits, error)
@@ -135,6 +135,8 @@ type AuditRecord struct {
 	Revision int       `json:"revision,omitempty"`
 	Result   string    `json:"result"`
 	Reason   string    `json:"reason,omitempty"`
+	// Stated is what an application said about the person it acted for. Actor is the application, which has proved itself.
+	Stated *core.Stated `json:"stated,omitempty"`
 }
 
 // Limits is what one day's calls took. Totals are by counter.

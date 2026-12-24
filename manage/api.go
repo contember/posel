@@ -207,6 +207,20 @@ var routes = map[string]route{
 	"DELETE /v1/suspensions/{id}": {Operator, func(c *Controller, r *http.Request, by string) (any, error) {
 		return map[string]bool{"resumed": true}, c.resume(r.Context(), r.PathValue("id"), by)
 	}},
+	"POST /v1/integrations/{upstream}/suspend": {Suspender, func(c *Controller, r *http.Request, by string) (any, error) {
+		var q applicationSuspendRequest
+		if err := readJSON(r, &q); err != nil {
+			return nil, err
+		}
+		return c.suspendAs(r.Context(), r.PathValue("upstream"), q, by)
+	}},
+	"POST /v1/suspensions/{id}/resume": {Suspender, func(c *Controller, r *http.Request, by string) (any, error) {
+		var q applicationResumeRequest
+		if err := readJSON(r, &q); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"resumed": true}, c.resumeAs(r.Context(), r.PathValue("id"), q.Stated, by)
+	}},
 	"POST /v1/refresh": {Operator, func(c *Controller, r *http.Request, by string) (any, error) {
 		var q refreshRequest
 		if err := readJSON(r, &q); err != nil {

@@ -26,6 +26,20 @@ type Suspension struct {
 	Forms   []Form     `json:"forms"`
 	At      time.Time  `json:"at"`
 	Expires *time.Time `json:"expires,omitempty"`
+	// Stated is there when an application made the suspension.
+	Stated *Stated `json:"stated,omitempty"`
+}
+
+// Stated is what an application says about a change it makes for a person. Nothing proves it.
+type Stated struct {
+	// Operation is the application's own number of the change, by which its records can be compared with the audit.
+	Operation string         `json:"operation"`
+	Operator  StatedOperator `json:"operator"`
+}
+
+type StatedOperator struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // Form is one name of a stopped thing and what it was: an origin, callers, or a grant's operation.

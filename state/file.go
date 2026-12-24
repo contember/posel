@@ -278,7 +278,7 @@ func (s *File) changeSuspensions(r AuditRecord, change func(*bbolt.Bucket) error
 }
 
 func (s *File) Suspend(_ context.Context, x core.Suspension, revision int) error {
-	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason}
+	r := AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target + " as " + x.ID, Result: "ok", Reason: x.Reason, Stated: x.Stated}
 	return s.changeSuspensions(r, func(b *bbolt.Bucket) error {
 		if active, err := readNumber(b.Tx().Bucket(bMeta).Get(kActive)); err != nil || active != int64(revision) {
 			return cmp.Or(err, ErrConflict)
@@ -287,8 +287,8 @@ func (s *File) Suspend(_ context.Context, x core.Suspension, revision int) error
 	})
 }
 
-func (s *File) Resume(_ context.Context, id, by string) error {
-	return s.changeSuspensions(AuditRecord{Actor: by, Action: "resume", Target: id, Result: "ok"}, func(b *bbolt.Bucket) error {
+func (s *File) Resume(_ context.Context, id, by string, stated *core.Stated) error {
+	return s.changeSuspensions(AuditRecord{Actor: by, Action: "resume", Target: id, Result: "ok", Stated: stated}, func(b *bbolt.Bucket) error {
 		if b.Get([]byte(id)) == nil {
 			return ErrNotFound
 		}

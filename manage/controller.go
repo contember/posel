@@ -24,6 +24,8 @@ const (
 	Operator = "operator"
 	Deployer = "deployer"
 	Auditor  = "auditor"
+	// Suspender is for applications alone. It stops whole upstreams and ends only the stops the same application made.
+	Suspender = "suspender"
 )
 
 // Controller changes the state and brings each change into effect.
@@ -69,9 +71,9 @@ func (c *Controller) Admit(source core.IdentitySource, callers map[string][]stri
 		if who == "" {
 			return errors.New("a caller has an empty subject")
 		}
-		// The API records who made a change. An application acts for a person whom a token does not name.
-		if len(list) != 1 || list[0] != Viewer {
-			return fmt.Errorf("%s: an application can only be a viewer", who)
+		// A token names a program and not the person it acts for, so only what a suspender does may go without a proof of one.
+		if len(list) == 0 || slices.ContainsFunc(list, func(r string) bool { return r != Viewer && r != Suspender }) {
+			return fmt.Errorf("%s: an application can only be a viewer and a suspender", who)
 		}
 	}
 	c.identity, c.callers = source, callers
@@ -390,24 +392,37 @@ type suspended struct {
 	Warning string `json:"warning,omitempty"`
 }
 
-func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (*suspended, error) {
+func newStop(q suspendRequest, by string, stated *core.Stated) (*suspended, error) {
 	if q.Reason == "" || !slices.Contains(core.Kinds, q.Kind) || q.Target == "" || q.Expires < 0 {
 		return nil, &problem{http.StatusBadRequest, "kind (upstream, principal or grant), target and reason are required"}
 	}
 	if len(q.Reason) > maxReason {
 		return nil, errLongReason
 	}
-	ctx, end := c.begin(ctx)
-	defer end()
-	x := &suspended{Suspension: core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC()}}
+	x := &suspended{Suspension: core.Suspension{ID: strings.ToLower(rand.Text()[:12]), Kind: q.Kind, Target: q.Target, Reason: q.Reason, By: by, At: time.Now().UTC(), Stated: stated}}
 	if q.Expires > 0 {
 		t := x.At.Add(time.Duration(q.Expires))
 		x.Expires = &t
 	}
+	return x, nil
+}
+
+func (c *Controller) suspend(ctx context.Context, q suspendRequest, by string) (*suspended, error) {
+	x, err := newStop(q, by, nil)
+	if err != nil {
+		return nil, err
+	}
+	ctx, end := c.begin(ctx)
+	defer end()
 	if err := c.storeStop(ctx, x); err != nil {
 		return nil, err
 	}
 	return x, c.publish(ctx)
+}
+
+// stopRecord is about a stop that was not made.
+func stopRecord(x *suspended, result string) state.AuditRecord {
+	return state.AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target, Result: result, Reason: x.Reason, Stated: x.Stated}
 }
 
 // storeStop does it anew when another instance has replaced the revision whose names the stop had learned.
@@ -436,7 +451,7 @@ func (c *Controller) learn(ctx context.Context, x *suspended) (int, error) {
 		return 0, err
 	case !x.Follow(spec) && !c.followRunning(x, spec):
 		// In an incident a mistyped name must not look like a stop.
-		return 0, c.reject(ctx, state.AuditRecord{Actor: x.By, Action: "suspend", Target: x.Kind + "/" + x.Target, Result: "unknown", Reason: x.Reason},
+		return 0, c.reject(ctx, stopRecord(x, "unknown"),
 			http.StatusNotFound, fmt.Sprintf("there is no %s %q; nothing was stopped", x.Kind, x.Target))
 	}
 	return revision, nil
@@ -453,12 +468,20 @@ func (c *Controller) followRunning(x *suspended, spec *core.Spec) bool {
 func (c *Controller) resume(ctx context.Context, id, by string) error {
 	ctx, end := c.begin(ctx)
 	defer end()
-	if err := c.store.Resume(ctx, id, by); errors.Is(err, state.ErrNotFound) {
-		return &problem{http.StatusNotFound, "no such suspension"}
-	} else if err != nil {
+	if err := c.endStop(ctx, id, by, nil); err != nil {
 		return err
 	}
 	return c.publish(ctx)
+}
+
+var errNoSuspension = &problem{http.StatusNotFound, "no such suspension"}
+
+func (c *Controller) endStop(ctx context.Context, id, by string, stated *core.Stated) error {
+	err := c.store.Resume(ctx, id, by, stated)
+	if errors.Is(err, state.ErrNotFound) {
+		return errNoSuspension
+	}
+	return err
 }
 
 type status struct {
