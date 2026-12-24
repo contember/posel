@@ -90,7 +90,7 @@ func TestSuspensionByApplication(t *testing.T) {
 	eventually(t, "both changes are in the log", func() bool { return len(changes()) == 2 })
 	for n, action := range []string{"suspend", "resume"} {
 		line := changes()[n]
-		if !strings.Contains(line, `"action":"`+action+`"`) || !strings.Contains(line, `"suspension":"`+made.ID+`"`) || !strings.Contains(line, `"actor":"`+rolePage+`"`) || strings.Contains(line, "Alice") || strings.Contains(line, "outage") {
+		if !strings.Contains(line, `"action":"`+action+`"`) || !strings.Contains(line, `"suspension":"`+made.ID+`"`) || !strings.Contains(line, `"actor":"`+rolePage+`"`) || !strings.Contains(line, `"expires":"20`) || strings.Contains(line, "Alice") || strings.Contains(line, "outage") {
 			t.Error(line)
 		}
 	}

@@ -308,7 +308,7 @@ func (c *Controller) Handler() http.Handler {
 			if err == nil && slices.Contains(roles, rt.role) {
 				out, err = rt.run(c, r, by)
 			} else if err == nil {
-				err = c.reject(r.Context(), state.AuditRecord{Actor: by, Action: pattern, Result: "forbidden"}, http.StatusForbidden, "the role "+rt.role+" is required")
+				err = c.forbid(r, by, pattern, rt.role)
 			}
 			// The server's limit counts from the request. A change that took longer is made, and its author must learn that.
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(core.DefaultCallerTimeout))

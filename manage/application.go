@@ -37,13 +37,27 @@ func checkStated(s *core.Stated) error {
 	return nil
 }
 
-// act is begin for an application. Many requests of a program in wrong hands must not stand in line before a person's.
+// act is begin for an application, for all that writes to the state. Many requests of a program in wrong hands must not stand in line before a person's.
 func (c *Controller) act(ctx context.Context) (context.Context, func(), error) {
 	if !c.acting.TryLock() {
-		return nil, nil, &problem{http.StatusTooManyRequests, "another change by an application is being made; nothing was changed"}
+		return nil, nil, &problem{http.StatusTooManyRequests, "another request of an application is being handled; nothing was changed"}
 	}
 	ctx, end := c.begin(ctx)
 	return ctx, func() { end(); c.acting.Unlock() }, nil
+}
+
+// forbid refuses a request without the needed role. The record of it competes with a person's change like any other write.
+func (c *Controller) forbid(r *http.Request, by, route, role string) error {
+	ctx := r.Context()
+	if subject(r) == "" {
+		held, end, err := c.act(ctx)
+		if err != nil {
+			return err
+		}
+		defer end()
+		ctx = held
+	}
+	return c.reject(ctx, state.AuditRecord{Actor: by, Action: route, Result: "forbidden"}, http.StatusForbidden, "the role "+role+" is required")
 }
 
 // suspendAs stops a whole upstream for an application, which states the person it acts for.

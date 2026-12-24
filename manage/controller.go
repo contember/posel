@@ -40,7 +40,7 @@ type Controller struct {
 
 	// changes makes check, store and activation of one change a single step.
 	changes sync.Mutex
-	// acting lets one application at a time wait for changes, so a person's stop has at most one of them ahead.
+	// acting lets one application at a time wait for changes, so they do not stand in line before a person's stop.
 	acting sync.Mutex
 	// broken is the last revision that did not run here.
 	broken int

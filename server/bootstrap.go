@@ -123,8 +123,8 @@ func (b *Bootstrap) check() error {
 		return errors.New("management: identity and callers belong together")
 	}
 	if m != nil && b.LogLevel > slog.LevelWarn {
-		for who, roles := range m.Callers {
-			if slices.Contains(roles, manage.Suspender) {
+		for _, who := range core.SortedKeys(m.Callers) {
+			if slices.Contains(m.Callers[who], manage.Suspender) {
 				return fmt.Errorf("management: %s is a suspender, so logLevel must let warnings through: they tell of its changes", who)
 			}
 		}

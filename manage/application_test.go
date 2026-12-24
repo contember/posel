@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,6 +119,34 @@ func TestApplicationsLeaveRoomForPeople(t *testing.T) {
 	i.want(t, i.resumeAs(t.Context(), person.ID, acting, "page"), http.StatusTooManyRequests)
 	if err := i.resume(t.Context(), person.ID, "olga"); err != nil {
 		t.Error(err)
+	}
+}
+
+// A refused request writes to the audit, so it may not stand in line before a person either.
+func TestForbiddenRequestsOfApplicationsLeaveRoomForPeople(t *testing.T) {
+	i := newInstance(t, filepath.Join(t.TempDir(), "state.db")).withShop(t)
+	i.identity, i.callers = anyone{}, map[string][]string{"web": {Suspender}}
+	ask := func() int {
+		w := httptest.NewRecorder()
+		i.Handler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/suspensions", strings.NewReader("{}")))
+		return w.Code
+	}
+	for range 2 {
+		if status := ask(); status != http.StatusForbidden {
+			t.Fatal(status)
+		}
+	}
+	before := i.lastAudit(t)
+	if before.Actor != "web" || before.Result != "forbidden" {
+		t.Errorf("%+v", before)
+	}
+	i.acting.Lock()
+	defer i.acting.Unlock()
+	if status := ask(); status != http.StatusTooManyRequests {
+		t.Error(status)
+	}
+	if r := i.lastAudit(t); r.Seq != before.Seq {
+		t.Errorf("%+v", r)
 	}
 }
 
