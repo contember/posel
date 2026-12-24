@@ -122,6 +122,9 @@ func grantEffect(a, b *core.Grant, key string) string {
 		}
 		return "the total and the memory of sent operations may start anew"
 	}
+	if strings.HasPrefix(key, "auth") {
+		return effect("upstream", key)
+	}
 	for _, part := range []struct {
 		label    string
 		from, to core.Rules

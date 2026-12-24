@@ -20,9 +20,16 @@ type Document struct {
 	Fields    []Field
 }
 
-// has says whether the body has a field of this name, in any case.
+// has says whether the body has something under this name, in any case: `item` also stands for `item.id` and `item[]`.
 func (d *Document) has(name string) bool {
-	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(f.Path, name) })
+	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(topName(f.Path), topName(name)) })
+}
+
+func topName(path string) string {
+	if i := strings.IndexAny(path, ".["); i > 0 {
+		return path[:i]
+	}
+	return path
 }
 
 // Value is the field's value, or "" when there is none.

@@ -62,8 +62,8 @@ func (MultipartBody) Operations() []string { return nil }
 var (
 	multipartType = regexp.MustCompile(`\A(?i:multipart/form-data; ?boundary)=(?:([A-Za-z0-9._-]{1,70})|"([A-Za-z0-9._-]{1,70})")\z`)
 	disposition   = regexp.MustCompile(`\Aform-data; name="([^"]*)"(?:; filename="([^"]+)")?\z`)
-	// Some clients write these for a quote and a line end inside a name, and only some servers read them back.
-	escapedInName = regexp.MustCompile(`(?i)%(22|0a|0d)`)
+	// Some clients write a character of a name like this, and only some servers read it back.
+	escapedInName = regexp.MustCompile(`(?i)%(22|0a|0d)|&#`)
 )
 
 func (MultipartBody) Read(contentType string, body []byte) (*Document, error) {
@@ -114,16 +114,17 @@ func readPart(part []byte) ([]Field, error) {
 	}
 	name, file := m[1], m[2]
 	if file == "" {
-		if header["content-type"] != "" && RequireType(header["content-type"], "text/plain") != nil {
-			return nil, errors.New("unexpected type of a value")
+		// Some servers take any part with a type for a file, and the value would be missing there.
+		if header["content-type"] != "" {
+			return nil, errors.New("a value with a type")
 		}
 		if !utf8.Valid(content) || hasControl(string(content), lineCharacters) {
 			return nil, errors.New("not plain text")
 		}
 		return []Field{{Path: name, Value: string(content)}}, nil
 	}
-	// Some servers cut a name at a slash.
-	if strings.ContainsAny(file, `/\`) || escapedInName.MatchString(file) {
+	// Some servers cut a name at a slash, or look for a second `name` behind a semicolon.
+	if strings.ContainsAny(file, `/\;`) || strings.Trim(file, ". ") == "" || escapedInName.MatchString(file) {
 		return nil, errors.New("unexpected name of a file")
 	}
 	kind, _, _ := strings.Cut(strings.ToLower(header["content-type"]), ";")

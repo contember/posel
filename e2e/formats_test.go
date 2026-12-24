@@ -43,6 +43,7 @@ grants:
     upstream: desk
     method: POST
     path: /files
+    query: {file: {optional: true}, page: {optional: true}}
     body: {module: multipart}
     fields:
       file.filename: {pattern: '[^/]{1,80}\.pdf'}
@@ -142,8 +143,9 @@ func TestFormAndFile(t *testing.T) {
 	form("application/json", `{"Url":"https://shop.example.com/","Method":"POST"}`).refused(t, "body-unreadable")
 
 	const boundary = "----formdata-0123"
+	uri := "/files"
 	upload := func(name, kind, content, more string) answer {
-		return p.call(ask{method: "POST", host: deskHost, uri: "/files", header: map[string]string{"Content-Type": "multipart/form-data; boundary=" + boundary},
+		return p.call(ask{method: "POST", host: deskHost, uri: uri, header: map[string]string{"Content-Type": "multipart/form-data; boundary=" + boundary},
 			body: "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\nContent-Type: " + kind + "\r\n\r\n" + content + "\r\n" + more + "--" + boundary + "--\r\n"})
 	}
 	upload(name, "application/pdf", content, "").want(t, 200, "answered", "")
@@ -156,6 +158,11 @@ func TestFormAndFile(t *testing.T) {
 	upload(name, "application/pdf", strings.Repeat("x", 1001), "").refused(t, "field-refused")
 	upload(name, "application/pdf", content, "--"+boundary+"\r\nContent-Disposition: form-data; name=\"public\"\r\n\r\ntrue\r\n").refused(t, "field-refused")
 	upload(name, "application/pdf", content+"\r\n--"+boundary+"--\r\n", "").refused(t, "body-unreadable")
+	// The file is under a name of its own, which the query must not have too.
+	uri = "/files?File=1"
+	upload(name, "application/pdf", content, "").refused(t, "query-refused")
+	uri = "/files?file=1"
+	upload(name, "application/pdf", content, "").refused(t, "query-refused")
 	p.post(deskHost, "/files", `{"file":{"filename":"a.pdf"}}`).refused(t, "body-unreadable")
 	v.expect(t, 2)
 }

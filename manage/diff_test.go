@@ -44,6 +44,7 @@ func TestPlanMarksWhatWidens(t *testing.T) {
 		{"fields: {a: {}, b: {}}", "fields: {a: {}}", unsure},
 		{"query: {q: {max: 1}}", "query: {q: {max: 2}}", widens},
 		{"params: {id: {in: [x]}}", "query: {}", unsure},
+		{"auth: [{module: bearer, token: a}]", "auth: [{module: bearer, token: b}]", "credentials change"},
 		{"fields: {a: {}, b: {}}", "fields: {a: {emptyArray: true}, b: {}}", ""},
 		{"fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [a, b]}", "fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [b, a]}", "the total and the memory of sent operations may start anew"},
 		{"fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [n], by: [a, b]}", "fields: {a: {}, b: {}, n: {}}, daily: {amount: n, max: 9, once: [n], by: [b, a]}", "the total and the memory of sent operations may start anew"},

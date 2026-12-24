@@ -236,6 +236,8 @@ grants:
 
 Make the rules of two such grants exclude each other: when both allow a call, the first by name does. The state of all integrations and `refresh` count the keys of the grants among those of the upstream, so `missing` can mean one of them. A suspension of one of these grants stops the other one too when they share the principal, the method and the path; see [Limits](#limits).
 
+Two such grants with a daily limit share its total and its memory of operations, as the total belongs to the operation of the vendor and not to a key. When the keys are of two accounts, put the field that tells them apart into `by`. Otherwise an operation that went out under one key ends under the other as `already-sent`.
+
 ## Bodies
 
 The upstream names the format of its bodies, `body: {module: json}`, and a grant can name its own in its place. A body in another format is refused, and so is one that two readers could take in two ways.
@@ -250,9 +252,13 @@ The vendor gets the form or the file byte for byte as the application wrote it. 
 Of `multipart` Posel takes one spelling, that of the common clients:
 
 - The boundary has letters, digits, `.`, `_` and `-` only. It stands nowhere but between the parts, there is no text before the first part or after the last one, and lines end with CR LF.
-- A part has `Content-Disposition: form-data` with the name and the file name in quotes, and may have `Content-Type`; a file must. Any other header, `filename*` included, is refused.
-- The name of a part has no dot. A file name has no slash, backslash or quote, neither as `%22`.
+- A part has `Content-Disposition: form-data` with the name and the file name in quotes. A file has a `Content-Type` too, and a value has none, as some servers take a value with a type for a file. Any other header, `filename*` included, is refused.
+- The name of a part has no dot. A file name has no slash, backslash, semicolon or quote, neither as `%22` nor as `&#34;`.
 - At most 1,000 parts. A value is text in UTF-8.
+
+`explain` takes a body as text, so it cannot judge a file.
+
+A name that is both in the query and in the body is refused as `query-refused`, whatever is under it: some servers merge the two and let one win.
 
 ## Login with a name and a password
 
