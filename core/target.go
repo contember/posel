@@ -45,7 +45,7 @@ func ParseTarget(raw string) (*Target, *Failure) {
 		t.Segments = append(t.Segments, segment)
 	}
 	if hasQuery {
-		params, ok := parsePairs(query)
+		params, ok := parsePairs(query, "")
 		if !ok {
 			return nil, RefuseStatus("query-not-canonical", 400)
 		}
@@ -95,9 +95,16 @@ func decodeSegment(s string) (string, bool) {
 	return b.String(), utf8.ValidString(b.String())
 }
 
-// parsePairs reads a query. Names must be plain; a value may use any valid percent-encoding, because
-// clients differ there and the value is compared after decoding.
-func parsePairs(s string) ([]Param, bool) {
+// lineCharacters may stand in a text of more lines.
+const lineCharacters = "\t\r\n"
+
+func hasControl(s, except string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return (r == 0x7f || r < 0x20) && !strings.ContainsRune(except, r) })
+}
+
+// parsePairs reads a query or a form. Names must be plain; a value may use any valid percent-encoding, because clients
+// differ there and the value is compared after decoding. Of the control characters it may have those in allowed.
+func parsePairs(s, allowed string) ([]Param, bool) {
 	var out []Param
 	for _, pair := range strings.Split(s, "&") {
 		name, value, ok := strings.Cut(pair, "=")
@@ -106,12 +113,7 @@ func parsePairs(s string) ([]Param, bool) {
 		}
 		name, err1 := url.QueryUnescape(name)
 		value, err2 := url.QueryUnescape(value)
-		if err1 != nil || err2 != nil || !utf8.ValidString(value) || !plainName(name) {
-			return nil, false
-		}
-		if strings.ContainsFunc(value, func(r rune) bool {
-			return r == 0x7f || r < 0x20
-		}) {
+		if err1 != nil || err2 != nil || !utf8.ValidString(value) || !plainName(name) || hasControl(value, allowed) {
 			return nil, false
 		}
 		out = append(out, Param{name, value})
