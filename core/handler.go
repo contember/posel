@@ -104,7 +104,7 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	}
 	refused := false
 	defer func() { leave(refused) }()
-	res, err := u.transport.send(ctx, call.cancel, d, r.Header)
+	res, err := s.transport(u, d.Grant).send(ctx, call.cancel, d, r.Header)
 	call.hush()
 	if err != nil {
 		refused = AsFailure(err).Result == Refused

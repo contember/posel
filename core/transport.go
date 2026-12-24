@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ type transport struct {
 	timeout time.Duration
 }
 
-func newTransport(ctx *Context, u *Upstream) (*transport, error) {
+func newTransport(ctx *Context, u *Upstream, credentials []json.RawMessage) (*transport, error) {
 	if err := ctx.App.Network.CheckOrigin(u.Origin); err != nil {
 		return nil, err
 	}
@@ -49,7 +50,7 @@ func newTransport(ctx *Context, u *Upstream) (*transport, error) {
 	}
 	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	owners := map[string]bool{}
-	for _, raw := range u.Auth {
+	for _, raw := range credentials {
 		auth, err := load[Auth](ctx, "auth", raw)
 		if err != nil {
 			return nil, err

@@ -66,7 +66,11 @@ type Grant struct {
 	// Operation and Fields judge a body that the upstream's format has read. Without them the request must have none.
 	Operation string `json:"operation,omitempty"`
 	Fields    Rules  `json:"fields,omitempty"`
-	Daily     *Daily `json:"daily,omitempty"`
+	// Auth and Body stand in place of the upstream's: a vendor may give one account several keys, or take JSON in one
+	// operation and a file in another.
+	Auth  []json.RawMessage `json:"auth,omitempty"`
+	Body  json.RawMessage   `json:"body,omitempty"`
+	Daily *Daily            `json:"daily,omitempty"`
 
 	path []pathSegment
 }
@@ -319,8 +323,15 @@ func (g *Grant) prepare(u *Upstream) error {
 			return fmt.Errorf("daily: %w", err)
 		}
 	}
-	if g.judgesBody() && u.Body == nil {
-		return errors.New("operation and fields need the upstream to name a body format")
+	if g.judgesBody() && u.Body == nil && g.Body == nil {
+		return errors.New("operation and fields need the upstream or the grant to name a body format")
+	}
+	if g.Body != nil && !g.judgesBody() {
+		return errors.New("body names a format, but there are no fields to judge")
+	}
+	// The stored form would not have it, and the upstream's credentials would come back after a restart.
+	if g.Auth != nil && len(g.Auth) == 0 {
+		return errors.New("auth is empty: name the credentials, or leave it out for those of the upstream")
 	}
 	if g.Fields != nil && len(g.Fields) == 0 {
 		return errors.New("fields is empty: name the fields, or leave it out for a request without a body")

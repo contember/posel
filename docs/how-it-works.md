@@ -226,6 +226,40 @@ An upstream can have several, such as a key in a header beside `basic`. Two modu
 
 A token and a key are one word. With a space inside, such as `Token abc`, they are not sent either: a vendor that repeats the key without the word before it would show it to the caller. A space or a tab at the end of the stored value counts too, so store the secret without it. The state of all integrations shows such a secret as `ok`, as it can be read; the call's reason is `credential-unavailable`.
 
+One vendor may give out several keys for one host, such as one for each sender's domain. A grant can name its own `auth`, which stands in place of the upstream's. The rules of the grant then decide which key a call gets:
+
+```yaml
+grants:
+  mail-first: {principal: web, upstream: mail, method: POST, path: /emails, fields: {from: {in: [info@first.example.com]}, …}}
+  mail-second: {principal: web, upstream: mail, method: POST, path: /emails, auth: [{module: bearer, token: "file://mail#second"}], fields: {from: {in: [info@second.example.com]}, …}}
+```
+
+Make the rules of two such grants exclude each other: when both allow a call, the first by name does. The state of all integrations and `refresh` count the keys of the grants among those of the upstream, so `missing` can mean one of them. A suspension of one of these grants stops the other one too when they share the principal, the method and the path; see [Limits](#limits).
+
+Two such grants with a daily limit share its total and its memory of operations, as the total belongs to the operation of the vendor and not to a key. When the keys are of two accounts, put the field that tells them apart into `by`. Otherwise an operation that went out under one key ends under the other as `already-sent`.
+
+## Bodies
+
+The upstream names the format of its bodies, `body: {module: json}`, and a grant can name its own in its place. A body in another format is refused, and so is one that two readers could take in two ways.
+
+- `json`. Rules name the values by their path, such as `totalPrice.amount` or `to[]`.
+- `form` is `application/x-www-form-urlencoded`. Values have no type. A name that comes twice needs `repeat: true` in its rule.
+- `multipart` is `multipart/form-data`, for files. A part without a file name is a value under its name. Of a file called `file` the rules see `file.filename`, `file.type` and `file.size` in bytes. Name all three, as a field without a rule is refused.
+- `gpwebpay`, [below](#gp-webpay).
+
+The vendor gets the form or the file byte for byte as the application wrote it. Posel does not look into a file: `file.type` is what the application says about it. Set `maxBody`, or a file over 64 KiB is refused.
+
+Of `multipart` Posel takes one spelling, that of the common clients:
+
+- The boundary has letters, digits, `.`, `_` and `-` only. It stands nowhere but between the parts, there is no text before the first part or after the last one, and lines end with CR LF.
+- A part has `Content-Disposition: form-data` with the name and the file name in quotes. A file has a `Content-Type` too, and a value has none, as some servers take a value with a type for a file. Any other header, `filename*` included, is refused.
+- The name of a part has no dot. A file has a name that is not empty: Bun sends an unnamed `Blob` with an empty one, which is refused. The name has no slash, backslash, semicolon or quote, neither as `%22` nor as `&#34;`.
+- At most 1,000 parts. A value is text in UTF-8.
+
+`explain` takes a body as text, so it cannot judge a file and refuses a body that is not UTF-8.
+
+A name that is both in the query and in the body is refused as `query-refused`, whatever is under it: some servers merge the two and let one win.
+
 ## Login with a name and a password
 
 `auth: [{module: json_login, url: …, username: …, password: …}]` posts both as a JSON object to `url`, reads a token from the JSON answer and sends it as a bearer. `usernameField`, `passwordField`, `tokenField` and `expiresField` rename the members, `lifetime` is used when the answer states none. The login takes at most 10 seconds and counts into `answerTimeout`. When it leaves less than half of that to a call other than `GET` and `HEAD`, the call is not sent and ends as `not-sent`, `timeout`; the next one has the token ready.
@@ -239,6 +273,16 @@ A login that fails means `not-sent`, with the reason `login-refused`, `login-unr
 A suspension ends a login too. It is confirmed when the login has ended, unless calls of another upstream wait for the same one.
 
 See `examples/json-login.yaml`.
+
+## Login of a service account
+
+`auth: [{module: jwt_bearer, url: …, issuer: …, key: …, scope: …}]` is for a vendor that gives an application a name and an RSA key, as Google does. Posel signs a statement with the key (RS256, RFC 7523) that names the `issuer`, the `scope` and the `url` as its audience and holds for an hour. It trades the statement at `url` for a token and sends that as a bearer. The answer must have `access_token` and `expires_in`.
+
+`issuer` and `key` are references. When the vendor hands out one JSON file, store it as it is and name its fields: `file://warehouse#client_email` and `file://warehouse#private_key`. The key is a PEM block without a password, PKCS #8 or PKCS #1. One that cannot be read or sign ends the call as `not-sent`, `signing-key-invalid`. The name is no credential, so an answer may have it.
+
+The host of `url` must be among those that the bootstrap allows. For the token, a refused login, a changed key and a suspension the same holds as for the login with a password.
+
+See `examples/service-account.yaml`.
 
 ## Running it
 
@@ -265,9 +309,9 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 - A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body, and binary bodies do not pass at all.
 - Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
-- Bodies are JSON, with at most 10,000 values and names of at most 256 bytes, or a GP webpay envelope. They may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
+- A JSON body has at most 10,000 values and names of at most 256 bytes, a form or a multipart body at most 1,000 fields or parts. A body may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
 - `min` and `max` compare numbers, so they let a fraction through. Where only whole units make sense, add `pattern: '\d+'`.
 - `Range` is not passed on. A credential the vendor echoes could be read in two halves, and neither would be masked.
 - An upstream is recognized by its origin. One apply that changes both its name and its origin leaves a suspension behind.
-- A suspended grant does not cover a new grant that allows the same call by another path, nor another principal's. It does cover another grant of the same principal for the same method, path and operation, such as one for another merchant. There is no stop for one operation of all principals. Suspend the upstream or the principal instead.
+- A suspended grant does not cover a new grant that allows the same call by another path, nor another principal's. It does cover another grant of the same principal for the same method, path and operation, such as one for another merchant or with another key. There is no stop for one operation of all principals. Suspend the upstream or the principal instead.
 - Applications are served over HTTP/1.1 and TLS 1.3 only. HTTP/1.0 is refused.

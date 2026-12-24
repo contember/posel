@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -20,9 +21,16 @@ type Document struct {
 	Fields    []Field
 }
 
-// has says whether the body has a field of this name, in any case.
+// has says whether the body has something under this name, in any case: `item` also stands for `item.id` and `item[]`.
 func (d *Document) has(name string) bool {
-	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(f.Path, name) })
+	return d != nil && slices.ContainsFunc(d.Fields, func(f Field) bool { return strings.EqualFold(topName(f.Path), topName(name)) })
+}
+
+func topName(path string) string {
+	if i := strings.IndexAny(path, ".["); i > 0 {
+		return path[:i]
+	}
+	return path
 }
 
 // Value is the field's value, or "" when there is none.
@@ -91,6 +99,9 @@ func FlattenJSON(data []byte) ([]Field, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("not UTF-8")
 	}
+	if !pairsSurrogates(data) {
+		return nil, errors.New("broken Unicode")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	f := flattener{dec: dec}
@@ -101,6 +112,40 @@ func FlattenJSON(data []byte) ([]Field, error) {
 		return nil, errors.New("data after the document")
 	}
 	return f.out, nil
+}
+
+// pairsSurrogates reports whether every escaped surrogate of a JSON document has its other half. Go replaces a lone one
+// with U+FFFD, another parser may keep it. A backslash stands only in a string there, or the document does not parse.
+func pairsSurrogates(data []byte) bool {
+	for {
+		i := bytes.IndexByte(data, '\\')
+		if i < 0 {
+			return true
+		}
+		data = data[i:]
+		r, ok := escapedUnit(data)
+		if !ok {
+			data = data[min(2, len(data)):]
+			continue
+		}
+		data = data[6:]
+		if !utf16.IsSurrogate(r) {
+			continue
+		}
+		if low, ok := escapedUnit(data); !ok || utf16.DecodeRune(r, low) == utf8.RuneError {
+			return false
+		}
+		data = data[6:]
+	}
+}
+
+// escapedUnit reads the `\uXXXX` that data starts with.
+func escapedUnit(data []byte) (rune, bool) {
+	if len(data) < 6 || data[0] != '\\' || data[1] != 'u' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(data[2:6]), 16, 16)
+	return rune(n), err == nil
 }
 
 type flattener struct {
@@ -171,10 +216,6 @@ func (f *flattener) value(path, at string, depth int) error {
 			return f.leaf(Field{Path: path, At: at, Kind: kind})
 		}
 	case string:
-		// Go replaces an unpaired surrogate; another parser may keep it.
-		if strings.ContainsRune(v, utf8.RuneError) {
-			return errors.New("broken Unicode")
-		}
 		return f.leaf(Field{Path: path, At: at, Value: v, Kind: String})
 	case json.Number:
 		return f.leaf(Field{Path: path, At: at, Value: v.String(), Kind: Number})

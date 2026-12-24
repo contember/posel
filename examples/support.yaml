@@ -1,0 +1,44 @@
+# A help desk that takes JSON, forms and files on one host and gives out one key for each brand.
+apiVersion: posel/v1
+trust:
+  platform: {module: token, issuer: https://issuer.example.com, audience: posel, keys: https://issuer.example.com/jwks.json}
+principals:
+  web: {identities: [{trust: platform, subject: "arn:aws:iam::123456789012:role/app-web"}]}
+upstreams:
+  desk:
+    origin: https://desk.example.com
+    auth: [{module: bearer, token: "file://desk#first"}]
+    body: {module: json}
+    maxBody: 10485760
+grants:
+  reply-first:
+    principal: web
+    upstream: desk
+    method: POST
+    path: /messages
+    fields: {from: {in: [help@first.example.com]}, to: {pattern: '[^@\s]+@[^@\s]+'}, text: {maxLength: 10000}}
+  # The sender in the body decides which of the two keys the call gets.
+  reply-second:
+    principal: web
+    upstream: desk
+    method: POST
+    path: /messages
+    auth: [{module: bearer, token: "file://desk#second"}]
+    fields: {from: {in: [help@second.example.com]}, to: {pattern: '[^@\s]+@[^@\s]+'}, text: {maxLength: 10000}}
+  redirect-call:
+    principal: web
+    upstream: desk
+    method: POST
+    path: "/calls/{id}"
+    body: {module: form}
+    fields: {Url: {pattern: 'https://shop\.example\.com/calls/[a-z]+'}, Method: {in: [POST]}}
+  attach:
+    principal: web
+    upstream: desk
+    method: POST
+    path: /files
+    body: {module: multipart}
+    fields:
+      file.filename: {maxLength: 200}
+      file.type: {in: [application/pdf, image/jpeg, image/png]}
+      file.size: {min: 1, max: 10000000}

@@ -44,7 +44,7 @@ func FuzzParseTarget(f *testing.F) {
 
 // An accepted JSON body has the leaves that Go's own decoder sees.
 func FuzzFlattenJSON(f *testing.F) {
-	for _, s := range []string{`{"a":1}`, `{"a":{"b":[1,"x",null]}}`, `{"a":1,"A":2}`, `[]`, `{"a":1}{}`, `{"a":1}}{"a":9}`, `{"a":1}]`, `{"a.b":1}`, `"\ud800"`} {
+	for _, s := range []string{`{"a":1}`, `{"a":{"b":[1,"x",null]}}`, `{"a":1,"A":2}`, `[]`, `{"a":1}{}`, `{"a":1}}{"a":9}`, `{"a":1}]`, `{"a.b":1}`, `"\ud800"`, `"\ud83d\ude00\ufffd\\"`, `"\`, `"\u`} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
@@ -65,6 +65,37 @@ func FuzzFlattenJSON(f *testing.F) {
 			t.Fatalf("%q: we see %d values, Go %d", raw, len(fields), n)
 		}
 	})
+}
+
+// U+FFFD itself is a character like any other. Go also reads a lone surrogate as one, and that is refused.
+func TestSurrogatesComeInPairs(t *testing.T) {
+	for raw, want := range map[string]string{
+		"\ufffd":             "\ufffd",
+		`a\ufffd\uFFFD`:      "a\ufffd\ufffd",
+		`\ud83d\uDE00\n`:     "😀\n",
+		`\\ud800`:            `\ud800`,
+		`\\\ud83d\ude00`:     `\😀`,
+		`\ud800`:             "",
+		`\ud800x`:            "",
+		`\udc00`:             "",
+		`\ud800\ud800`:       "",
+		`\ud800\\udc00`:      "",
+		`\ude00\ud83d`:       "",
+		`\ud83d\ude00\ud83d`: "",
+		`\\\ud800`:           "",
+	} {
+		fields, err := FlattenJSON([]byte(`{"a":"` + raw + `"}`))
+		if want == "" {
+			if err == nil {
+				t.Errorf("%s was accepted as %q", raw, fields[0].Value)
+			}
+		} else if err != nil || fields[0].Value != want {
+			t.Errorf("%s: %v %v, want %q", raw, fields, err, want)
+		}
+	}
+	if _, err := FlattenJSON([]byte(`{"\ud800":1}`)); err == nil {
+		t.Error("a name with a lone surrogate was accepted")
+	}
 }
 
 func leaves(v any) int {

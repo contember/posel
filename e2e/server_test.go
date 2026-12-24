@@ -446,7 +446,7 @@ func TestExamples(t *testing.T) {
 		t.Errorf("%v %s", err, out)
 	}
 	p := newWorld(t).controller(options{})
-	for _, spec := range []string{"mail", "gpwebpay", "json-login"} {
+	for _, spec := range []string{"mail", "gpwebpay", "json-login", "service-account", "support"} {
 		p.ok("deployer", "validate", "-f", "../examples/"+spec+".yaml")
 	}
 }
