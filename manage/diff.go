@@ -176,7 +176,9 @@ func ruleEffect(a, b *core.Rule, attribute string) string {
 	case attribute == ".min":
 		return bound(lowest(a), lowest(b), -1)
 	case attribute == ".maxLength":
-		return bound(length(a), length(b), +1)
+		return bound(whole(a.MaxLength), whole(b.MaxLength), +1)
+	case attribute == ".maxItems":
+		return bound(whole(a.MaxItems), whole(b.MaxItems), +1)
 	}
 	return unsure
 }
@@ -189,11 +191,11 @@ func lowest(r *core.Rule) *json.Number {
 	return r.Min
 }
 
-func length(r *core.Rule) *json.Number {
-	if r.MaxLength == nil {
+func whole(limit *int) *json.Number {
+	if limit == nil {
 		return nil
 	}
-	return new(json.Number(strconv.Itoa(*r.MaxLength)))
+	return new(json.Number(strconv.Itoa(*limit)))
 }
 
 // bound compares two limits; outward is the direction in which a limit lets more through.

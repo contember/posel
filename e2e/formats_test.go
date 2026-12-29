@@ -31,6 +31,12 @@ grants:
     path: /emails
     auth: [{module: bearer, token: "file://desk#second"}]
     fields: {from: {in: [info@second.example.com]}, text: {}}
+  orders:
+    principal: web
+    upstream: desk
+    method: POST
+    path: /orders
+    fields: {"[].code": {pattern: '[a-z]+', maxItems: 1}, "[].note": {optional: true}}
   call:
     principal: web
     upstream: desk
@@ -109,13 +115,30 @@ func TestKeyOfTheGrant(t *testing.T) {
 
 	good := w.deskSpec()
 	for want, change := range map[string][2]string{
-		"auth is empty":             {`auth: [{module: bearer, token: "file://desk#second"}]`, "auth: []"},
-		"unknown module auth.other": {`auth: [{module: bearer, token: "file://desk#second"}]`, "auth: [{module: other}]"},
-		"unknown module body.other": {"body: {module: form}", "body: {module: other}"},
-		"no fields to judge":        {`path: "/tickets/{id}"}`, `path: "/tickets/{id}", body: {module: form}}`},
+		"auth is empty":                             {`auth: [{module: bearer, token: "file://desk#second"}]`, "auth: []"},
+		"unknown module auth.other":                 {`auth: [{module: bearer, token: "file://desk#second"}]`, "auth: [{module: other}]"},
+		"unknown module body.other":                 {"body: {module: form}", "body: {module: other}"},
+		"maxItems is for the arrays of a JSON body": {"note: {optional: true, maxLength: 20}", "'note[]': {optional: true, maxItems: 1}"},
+		"no fields to judge":                        {`path: "/tickets/{id}"}`, `path: "/tickets/{id}", body: {module: form}}`},
 	} {
 		p.fails(want, "deployer", "validate", "-f", w.file("bad.yaml", strings.Replace(good, change[0], change[1], 1)))
 	}
+}
+
+// Two valid items in one call are refused where the grant allows one.
+func TestItemsOfOneCall(t *testing.T) {
+	w := newWorld(t)
+	v, _, _ := w.desk()
+	p := w.start(options{spec: w.deskSpec()})
+	post := func(body string) answer {
+		return p.call(ask{method: "POST", host: deskHost, uri: "/orders", body: body, header: map[string]string{"Content-Type": "application/json"}})
+	}
+	post(`[{"code":"a"}]`).want(t, 200, "answered", "")
+	post(`[{"code":"b","note":"x"}]`).want(t, 200, "answered", "")
+	for _, body := range []string{`[{"code":"a"},{"code":"b"}]`, `[{"code":"a"},{"note":"x"}]`, `[]`} {
+		post(body).refused(t, "field-refused")
+	}
+	v.expect(t, 2)
 }
 
 // The vendor gets the form or the file byte for byte, and nothing of it reaches the log.

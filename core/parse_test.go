@@ -285,6 +285,53 @@ func TestRulesOnStructure(t *testing.T) {
 	}
 }
 
+func TestItemsOfAnArray(t *testing.T) {
+	one := func() *Rule { return &Rule{MaxItems: new(1)} }
+	optional := func() *Rule { return &Rule{MaxItems: new(1), Optional: true} }
+	free := func() *Rule { return &Rule{Optional: true} }
+	for _, c := range []struct {
+		name  string
+		rules Rules
+		body  string
+		want  string
+	}{
+		{"one", Rules{"to[]": one()}, `{"to":["a"]}`, ""},
+		{"two", Rules{"to[]": one()}, `{"to":["a","b"]}`, "to[]"},
+		{"two alike", Rules{"to[]": one()}, `{"to":["a","a"]}`, "to[]"},
+		{"two empty ones", Rules{"to[]": one()}, `{"to":[null,{}]}`, "to[]"},
+		{"a limit of two", Rules{"to[]": {MaxItems: new(2)}}, `{"to":["a","b"]}`, ""},
+		{"three over a limit of two", Rules{"to[]": {MaxItems: new(2)}}, `{"to":["a","b","c"]}`, "to[]"},
+		{"none is not opened by the limit", Rules{"to[]": optional()}, `{"to":[]}`, "to"},
+		{"none where the array may be empty", Rules{"to": {EmptyArray: true, Optional: true}, "to[]": optional()}, `{"to":[]}`, ""},
+		{"no array", Rules{"to[]": optional(), "note": free()}, `{"note":"x"}`, ""},
+		{"the body is the array, one", Rules{"[].code": one()}, `[{"code":"a"}]`, ""},
+		{"the body is the array, two", Rules{"[].code": one()}, `[{"code":"a"},{"code":"b"}]`, "[]"},
+		{"the second item lacks the field with the limit", Rules{"[].code": free(), "[].note": optional()}, `[{"code":"a","note":"x"},{"code":"b"}]`, "[]"},
+		{"a field under the item", Rules{"[].buyer.name": one()}, `[{"buyer":{"name":"a"}},{"buyer":{"name":"b"}}]`, "[]"},
+		{"a subtree", Rules{"lines[].**": one()}, `{"lines":[{"a":1},{"b":{"c":2}}]}`, "lines[]"},
+		{"the inner array alone is limited", Rules{"lines[].tags[]": one()}, `{"lines":[{"tags":["x"]},{"tags":["y"]}]}`, ""},
+		{"the inner array of the second item", Rules{"lines[].tags[]": one()}, `{"lines":[{"tags":["x"]},{"tags":["y","z"]}]}`, "lines[].tags[]"},
+		{"the outer array alone is limited", Rules{"lines[].sku": one(), "lines[].tags[]": free()}, `{"lines":[{"sku":"a","tags":["x","y"]}]}`, ""},
+		{"an array of arrays", Rules{"rows[][]": one()}, `{"rows":[["a"],["b"]]}`, ""},
+		{"an array of arrays, two in one", Rules{"rows[][]": one()}, `{"rows":[["a"],["b","c"]]}`, "rows[][]"},
+		{"another array", Rules{"to[]": one(), "cc[]": free()}, `{"to":["a"],"cc":["b","c"]}`, ""},
+		{"the stricter of two limits", Rules{"[].a": {MaxItems: new(3)}, "[].b": one()}, `[{"a":1,"b":1},{"a":2,"b":2}]`, "[]"},
+	} {
+		if err := c.rules.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		fields, err := FlattenJSON([]byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 50 {
+			if got := c.rules.check(fields); got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
+			}
+		}
+	}
+}
+
 // A wider rule does not open the array that a narrower one wants empty. A rule for its elements does.
 func TestEmptyArrayUnderAWiderRule(t *testing.T) {
 	for _, c := range []struct{ body, more, want string }{

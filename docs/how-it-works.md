@@ -281,10 +281,20 @@ Two such grants with a daily limit share its total and its memory of operations,
 
 The upstream names the format of its bodies, `body: {module: json}`, and a grant can name its own in its place. A body in another format is refused, and so is one that two readers could take in two ways.
 
-- `json`. Rules name the values by their path, such as `totalPrice.amount` or `to[]`.
+- `json`. Rules name the values by their path, such as `totalPrice.amount` or `to[]`. A rule judges every item of an array on its own; `maxItems` says how many there may be, see below.
 - `form` is `application/x-www-form-urlencoded`. Values have no type. A name that comes twice needs `repeat: true` in its rule.
 - `multipart` is `multipart/form-data`, for files. A part without a file name is a value under its name. Of a file called `file` the rules see `file.filename`, `file.type` and `file.size` in bytes. Name all three, as a field without a rule is refused.
 - `gpwebpay`, [below](#gp-webpay).
+
+`maxItems: 1` in the rule for `to[]` or `lines[].sku` lets through an array of one item. It limits the array that the last `[]` of the name stands for:
+
+- It counts the items, not the values of that one field: a second item without a `sku` is over the limit too.
+- An array inside an array has the limit for each one, so with `lines[].tags[]` it is the tags of every line.
+- One rule of the array is enough. When more have a limit, the lowest holds.
+- It does not allow an empty array. For that add a rule for `to` with `emptyArray: true`, and make the rules of the items optional.
+- It is for JSON alone. In a query and a form a name that comes twice may be one item or two, depending on the server, so there `maxItems` is an error.
+
+Without `maxItems` a caller can put several operations into one call to a vendor that takes them in bulk. Each of them passes the rules, but they are one call for `calls` and in the log.
 
 The vendor gets the form or the file byte for byte as the application wrote it. Posel does not look into a file: `file.type` is what the application says about it. Set `maxBody`, or a file over 64 KiB is refused.
 

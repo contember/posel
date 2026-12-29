@@ -111,6 +111,9 @@ func (s *Snapshot) load() error {
 		if known := format.Operations(); g.Operation != "" && !slices.Contains(known, g.Operation) || g.Operation == "" && g.Fields != nil && known != nil {
 			errs = append(errs, fmt.Errorf("grant %s: operation %q is not one of %v", name, g.Operation, known))
 		}
+		if _, ok := format.(*JSONBody); !ok && g.Fields.limitsItems() != "" {
+			errs = append(errs, fmt.Errorf("grant %s: fields.%s: maxItems is for the arrays of a JSON body", name, g.Fields.limitsItems()))
+		}
 	}
 	return errors.Join(errs...)
 }
