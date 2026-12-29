@@ -33,7 +33,9 @@ type transport struct {
 	reads, writes *http.Transport
 	// readers need the whole answer before the caller gets any of it.
 	readers []AnswerReader
-	timeout time.Duration
+	// presents says that a client certificate goes with every call.
+	presents bool
+	timeout  time.Duration
 }
 
 func newTransport(ctx *Context, u *Upstream, credentials []json.RawMessage) (*transport, error) {
@@ -64,6 +66,14 @@ func newTransport(ctx *Context, u *Upstream, credentials []json.RawMessage) (*tr
 		t.auths = append(t.auths, auth)
 		if reader, ok := auth.(AnswerReader); ok {
 			t.readers = append(t.readers, reader)
+		}
+		if certificate, ok := auth.(TLSAuth); ok {
+			if t.presents {
+				return nil, errors.New("auth: two modules set the client certificate")
+			}
+			t.presents = true
+			certificate.ConfigureTLS(t.reads.TLSClientConfig)
+			certificate.ConfigureTLS(t.writes.TLSClientConfig)
 		}
 	}
 	return t, nil
@@ -175,7 +185,7 @@ func (t *transport) exchange(ctx context.Context, call *Call, limit *time.Timer)
 	res, err := connection.RoundTrip(out)
 	call.answerMs = time.Since(call.sentAt).Milliseconds()
 	if err != nil {
-		return nil, Unknown, classify(ctx, err, connected.Load())
+		return nil, Unknown, t.classify(ctx, err, connected.Load())
 	}
 	return t.answer(ctx, call, res, limit)
 }
@@ -185,9 +195,10 @@ func reads(method string) bool { return method == http.MethodGet || method == ht
 type onlyReader struct{ io.Reader }
 
 // classify needs only one fact to say "not sent": no connection was ever ready to carry the request.
-func classify(ctx context.Context, err error, connected bool) *Failure {
+func (t *transport) classify(ctx context.Context, err error, connected bool) *Failure {
 	reason := "connection"
 	var timeout net.Error
+	var alert *net.OpError
 	var verify *tls.CertificateVerificationError
 	switch {
 	case ctx.Err() != nil:
@@ -196,6 +207,8 @@ func classify(ctx context.Context, err error, connected bool) *Failure {
 		reason = "address-refused"
 	case errors.As(err, &verify):
 		reason = "vendor-certificate"
+	case t.presents && errors.As(err, &alert) && alert.Op == "remote error" && refusesCertificate[alert.Err.Error()]:
+		reason = "client-certificate"
 	case errors.As(err, &timeout) && timeout.Timeout():
 		reason = "timeout"
 	}
@@ -203,6 +216,14 @@ func classify(ctx context.Context, err error, connected bool) *Failure {
 		return FailAfterSend(reason)
 	}
 	return FailBeforeSend(reason)
+}
+
+// refusesCertificate are the alerts by which a server refuses a client's certificate, in the words of Go's library. A
+// handshake that finds no common cipher ends by the last one too, and Go does not say which of the two it was.
+var refusesCertificate = map[string]bool{
+	"tls: bad certificate": true, "tls: unsupported certificate": true, "tls: revoked certificate": true, "tls: expired certificate": true,
+	"tls: unknown certificate": true, "tls: unknown certificate authority": true, "tls: access denied": true, "tls: certificate required": true,
+	"tls: handshake failure": true,
 }
 
 // answered are the vendor's headers that reach the application. Any other could carry the credential in a spelling that

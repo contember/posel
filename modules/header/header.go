@@ -30,13 +30,20 @@ type Header struct {
 
 var (
 	name = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-	// taken are the headers by which a request is read. A key in one of them would change the call.
+	// taken are the headers by which a request is read. A value in one of them would change the call.
 	taken = []string{"accept-encoding", "connection", "content-encoding", "content-language", "content-length", "content-type", "expect", "host", "keep-alive", "proxy-connection", "range", "te", "trailer", "transfer-encoding", "upgrade", "x-http-method", "x-http-method-override", "x-method-override"}
 )
 
+func checkName(header string) error {
+	if lower := strings.ToLower(header); !name.MatchString(header) || slices.Contains(taken, lower) || strings.HasPrefix(lower, "x-posel-") {
+		return errors.New("name must be the vendor's header for the value, such as X-Api-Key, of letters, digits and dashes")
+	}
+	return nil
+}
+
 func (h *Header) Provision(ctx *core.Context) (err error) {
-	if lower := strings.ToLower(h.Name); !name.MatchString(h.Name) || slices.Contains(taken, lower) || strings.HasPrefix(lower, "x-posel-") {
-		return errors.New("name must be the vendor's header for the key, such as X-Api-Key, of letters, digits and dashes")
+	if err := checkName(h.Name); err != nil {
+		return err
 	}
 	h.secret, err = ctx.Secret(h.Value)
 	return err
