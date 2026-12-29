@@ -80,6 +80,12 @@ func TestClientCertificate(t *testing.T) {
 			p.get(bankHost, "/accounts/1").want(t, 502, "not-sent", "credential-unavailable")
 			v.expect(t, 4)
 
+			// Nor does it once the secret is gone.
+			w.remove("bank")
+			p.fails("", "operator", "refresh", "bank")
+			p.get(bankHost, "/accounts/1").want(t, 502, "not-sent", "credential-unavailable")
+			v.expect(t, 4)
+
 			// One of another authority goes out too, so that the vendor's refusal has a name. In TLS 1.3 the client has
 			// finished by then: nothing proves that the request did not arrive, and the broken connection can hide the alert.
 			w.bankKeys(newAuthority("strangers").issue(time.Hour, "stranger"))

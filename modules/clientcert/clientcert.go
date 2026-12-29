@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/contember/posel/core"
@@ -21,9 +22,9 @@ type Certificate struct {
 
 	certificate, key *core.Secret
 
-	mu      sync.Mutex
-	version int
-	pair    *tls.Certificate
+	mu   sync.Mutex
+	from []string
+	pair *tls.Certificate
 }
 
 func (c *Certificate) Provision(ctx *core.Context) (err error) {
@@ -38,26 +39,22 @@ func (c *Certificate) Owns() []string { return nil }
 
 // Apply makes the pair ready, so a call without a usable one ends before anything is sent.
 func (c *Certificate) Apply(ctx context.Context, call *core.Call) error {
-	values, version, err := core.GetTogether(ctx, c.certificate, c.key)
+	// Held over the read too, or a call that read before a change could put the old pair back after another took the new one.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	values, _, err := core.GetTogether(ctx, c.certificate, c.key)
 	if err != nil {
 		return err
 	}
-	return c.take(values[0], values[1], version)
-}
-
-func (c *Certificate) take(certificate, key string, version int) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// A call that read the secret before a change must not put the old pair back.
-	if version <= c.version {
+	if slices.Equal(values, c.from) {
 		return nil
 	}
-	pair, err := tls.X509KeyPair([]byte(certificate), []byte(key))
+	pair, err := tls.X509KeyPair([]byte(values[0]), []byte(values[1]))
 	if err != nil {
 		// The library's text may quote the key.
 		return errors.New("the client certificate and its key are not a pair")
 	}
-	c.version, c.pair = version, &pair
+	c.from, c.pair = values, &pair
 	return nil
 }
 

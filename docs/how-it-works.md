@@ -28,7 +28,7 @@ Every answer of Posel has `X-Posel-Result`:
 - A result speaks about one attempt. A `refused` or `not-sent` that follows a `maybe-sent` of the same operation does not mean that the operation did not happen. Where a grant has a daily limit, Posel knows its operations and says `already-sent` instead.
 - Switch off your HTTP client's own retries for writes. Posel sends a call once, but it cannot know that two calls are one.
 - A request that is not valid HTTP gets 400, 417, 431, 501 or 505 from the HTTP server without `X-Posel-Result`. Nothing was sent.
-- `client-certificate` means that the vendor ended the TLS handshake by an alert that refuses Posel's [client certificate](#client-certificate). It is `not-sent` when the vendor refused it before the request went out, otherwise `maybe-sent`.
+- `client-certificate` means that the vendor ended the TLS handshake by an alert that servers use to refuse a [client certificate](#client-certificate); a handshake without a common cipher can end the same way. It is `not-sent` when the vendor refused it before the request went out, otherwise `maybe-sent`.
 - `identity-unavailable` (503) means that Posel could not read the issuer's keys. The token may be fine.
 
 ## Time limits
