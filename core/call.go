@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"regexp"
@@ -78,6 +79,9 @@ type Auth interface {
 	// Apply runs before anything is sent, so its error means the call was not sent.
 	Apply(ctx context.Context, call *Call) error
 }
+
+// TLSAuth is an Auth that proves the caller in the TLS handshake. ConfigureTLS runs once, when the spec is loaded.
+type TLSAuth interface{ ConfigureTLS(config *tls.Config) }
 
 // Rejectable is an Auth that wants to know that the vendor answered 401, so the next call does not use the same token.
 // The rejected call is not repeated.

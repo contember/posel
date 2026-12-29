@@ -28,6 +28,7 @@ Every answer of Posel has `X-Posel-Result`:
 - A result speaks about one attempt. A `refused` or `not-sent` that follows a `maybe-sent` of the same operation does not mean that the operation did not happen. Where a grant has a daily limit, Posel knows its operations and says `already-sent` instead.
 - Switch off your HTTP client's own retries for writes. Posel sends a call once, but it cannot know that two calls are one.
 - A request that is not valid HTTP gets 400, 417, 431, 501 or 505 from the HTTP server without `X-Posel-Result`. Nothing was sent.
+- `client-certificate` means that the vendor refused Posel's [client certificate](#client-certificate). It is `not-sent` when the vendor refused it before the request went out, otherwise `maybe-sent`.
 - `identity-unavailable` (503) means that Posel could not read the issuer's keys. The token may be fine.
 
 ## Time limits
@@ -264,6 +265,17 @@ grants:
 Make the rules of two such grants exclude each other: when both allow a call, the first by name does. The state of all integrations and `refresh` count the keys of the grants among those of the upstream, so `missing` can mean one of them. A suspension of one of these grants stops the other one too when they share the principal, the method and the path; see [Limits](#limits).
 
 Two such grants with a daily limit share its total and its memory of operations, as the total belongs to the operation of the vendor and not to a key. When the keys are of two accounts, put the field that tells them apart into `by`. Otherwise an operation that went out under one key ends under the other as `already-sent`.
+
+## Client certificate
+
+`{module: client_certificate, certificate: "file://bank#certificate", key: "file://bank#key"}` proves Posel to the vendor in the TLS handshake. Both are in PEM, the certificate first and its chain after it. It goes beside other modules, such as a key in a header, and an upstream can have one.
+
+- Without a usable pair the call ends as `not-sent`, `credential-unavailable`. A changed pair is used by the next new connection; an open one keeps the pair it began with.
+- `renegotiation: true` is for a vendor that asks for the certificate only after it has read the request. Posel then allows one new handshake in a connection of TLS 1.2. Leave it out unless the vendor needs it: the call then fails with the reason `connection`.
+- With TLS 1.3, and with renegotiation, the vendor can refuse the certificate when it already has the request. Such a call is `maybe-sent`.
+- A vendor with which Posel shares no cipher ends the handshake by the same alert as one that refuses the certificate, so the reason is `client-certificate` then too.
+
+`{module: call_number, name: X-Request-Id}` sends the number of the call, the one in `X-Posel-Call`, in a header of the vendor's own. It is no secret; it lets the vendor find the call in its log.
 
 ## Bodies
 

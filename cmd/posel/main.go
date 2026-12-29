@@ -12,6 +12,7 @@ import (
 
 	"github.com/contember/posel/manage"
 	_ "github.com/contember/posel/modules/bearer"
+	_ "github.com/contember/posel/modules/clientcert"
 	_ "github.com/contember/posel/modules/gpwebpay"
 	_ "github.com/contember/posel/modules/header"
 	_ "github.com/contember/posel/modules/identity"
