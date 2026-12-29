@@ -69,22 +69,30 @@ func TestClientCertificate(t *testing.T) {
 				t.Errorf("after the change got %s", a.body)
 			}
 
-			// A pair that does not fit is not sent, and nothing quotes it.
+			// A read goes on by the connection it has, with the certificate it began with.
+			if a := p.get(bankHost, "/accounts/1").want(t, 200, "answered", ""); a.body != `{"name":"first"}` {
+				t.Errorf("an open connection got %s", a.body)
+			}
+
+			// A pair that does not fit is not sent, and nothing quotes it. An open connection does not help.
 			w.bankKeys(leaf{first.cert, second.key})
 			p.ok("operator", "refresh", "bank")
 			p.get(bankHost, "/accounts/1").want(t, 502, "not-sent", "credential-unavailable")
-			v.expect(t, 3)
+			v.expect(t, 4)
 
 			// One of another authority goes out too, so that the vendor's refusal has a name. In TLS 1.3 the client has
-			// finished by then, so nothing proves that the request did not arrive.
+			// finished by then: nothing proves that the request did not arrive, and the broken connection can hide the alert.
 			w.bankKeys(newAuthority("strangers").issue(time.Hour, "stranger"))
 			p.ok("operator", "refresh", "bank")
-			result, status := "not-sent", 502
-			if version == tls.VersionTLS13 {
-				result, status = "maybe-sent", 504
+			refused := p.post(bankHost, "/payments", `{"id":"3"}`)
+			if version == tls.VersionTLS12 {
+				refused.want(t, 502, "not-sent", "client-certificate")
+			} else if refused.reason == "connection" {
+				refused.want(t, 504, "maybe-sent", "connection")
+			} else {
+				refused.want(t, 504, "maybe-sent", "client-certificate")
 			}
-			p.post(bankHost, "/payments", `{"id":"3"}`).want(t, status, result, "client-certificate")
-			v.expect(t, 3)
+			v.expect(t, 4)
 		})
 	}
 }
