@@ -249,10 +249,11 @@ func (rs Rules) check(fields []Field) string {
 func arrayOf(name string) string { return name[:strings.LastIndex(name, "[]")+2] }
 
 // holdsMore says whether an array of this name has more than limit items. Every item has a field of its own, if only an
-// empty one, so the highest position tells.
+// empty one, so the highest position tells. A name in other letters counts as this one: a wider rule may let it through.
 func holdsMore(array string, limit int, fields []Field) bool {
+	folded, level := foldCase(array), strings.Count(array, "[]")
 	for _, f := range fields {
-		item, ok := elementAt(f.At, array, f.Path, strings.Count(array, "[]"))
+		item, ok := elementAt(f.At, folded, foldCase(f.Path), level)
 		if !ok {
 			continue
 		}

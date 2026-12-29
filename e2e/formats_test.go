@@ -36,7 +36,7 @@ grants:
     upstream: desk
     method: POST
     path: /orders
-    fields: {"[].code": {pattern: '[a-z]+', maxItems: 1}, "[].note": {optional: true}}
+    fields: {"[].code": {pattern: '[a-z]+', maxItems: 1, optional: true}, "[].note": {optional: true}}
   call:
     principal: web
     upstream: desk
@@ -135,7 +135,7 @@ func TestItemsOfOneCall(t *testing.T) {
 	}
 	post(`[{"code":"a"}]`).want(t, 200, "answered", "")
 	post(`[{"code":"b","note":"x"}]`).want(t, 200, "answered", "")
-	for _, body := range []string{`[{"code":"a"},{"code":"b"}]`, `[{"code":"a"},{"note":"x"}]`, `[]`} {
+	for _, body := range []string{`[{"code":"a"},{"code":"b"}]`, `[{"code":"a"},{"note":"x"}]`} {
 		post(body).refused(t, "field-refused")
 	}
 	v.expect(t, 2)

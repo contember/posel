@@ -303,6 +303,7 @@ func TestItemsOfAnArray(t *testing.T) {
 		{"three over a limit of two", Rules{"to[]": {MaxItems: new(2)}}, `{"to":["a","b","c"]}`, "to[]"},
 		{"none is not opened by the limit", Rules{"to[]": optional()}, `{"to":[]}`, "to"},
 		{"none where the array may be empty", Rules{"to": {EmptyArray: true, Optional: true}, "to[]": optional()}, `{"to":[]}`, ""},
+		{"one where the array may be empty", Rules{"to": {EmptyArray: true, Optional: true}, "to[]": optional()}, `{"to":["a"]}`, ""},
 		{"no array", Rules{"to[]": optional(), "note": free()}, `{"note":"x"}`, ""},
 		{"the body is the array, one", Rules{"[].code": one()}, `[{"code":"a"}]`, ""},
 		{"the body is the array, two", Rules{"[].code": one()}, `[{"code":"a"},{"code":"b"}]`, "[]"},
@@ -315,6 +316,10 @@ func TestItemsOfAnArray(t *testing.T) {
 		{"an array of arrays", Rules{"rows[][]": one()}, `{"rows":[["a"],["b"]]}`, ""},
 		{"an array of arrays, two in one", Rules{"rows[][]": one()}, `{"rows":[["a"],["b","c"]]}`, "rows[][]"},
 		{"another array", Rules{"to[]": one(), "cc[]": free()}, `{"to":["a"],"cc":["b","c"]}`, ""},
+		{"other letters under a wider rule", Rules{"x.**": free(), "x.to[].code": optional()}, `{"x":{"To":[{"o":1},{"o":2}]}}`, "x.to[]"},
+		{"one item in other letters under a wider rule", Rules{"x.**": free(), "x.to[].code": optional()}, `{"x":{"To":[{"o":1}]}}`, ""},
+		{"a letter with two lower-case forms", Rules{"x.**": free(), "x.items[].code": optional()}, `{"x":{"item\u017f":[{"o":1},{"o":2}]}}`, "x.items[]"},
+		{"other letters above an inner array", Rules{"[].**": free(), "[].tags[].id": optional()}, `[{"Tags":[{"o":1},{"o":2}]}]`, "[].tags[]"},
 		{"the stricter of two limits", Rules{"[].a": {MaxItems: new(3)}, "[].b": one()}, `[{"a":1,"b":1},{"a":2,"b":2}]`, "[]"},
 	} {
 		if err := c.rules.prepare(); err != nil {

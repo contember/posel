@@ -291,7 +291,8 @@ The upstream names the format of its bodies, `body: {module: json}`, and a grant
 - It counts the items, not the values of that one field: a second item without a `sku` is over the limit too.
 - An array inside an array has the limit for each one, so with `lines[].tags[]` it is the tags of every line.
 - One rule of the array is enough. When more have a limit, the lowest holds.
-- It does not allow an empty array. For that add a rule for `to` with `emptyArray: true`, and make the rules of the items optional.
+- It does not allow an empty array. For that add a rule for `to` with `emptyArray: true` and `optional: true`, and make the rules of the items optional.
+- A name that differs only in case counts as the same one, as some vendors read it so.
 - It is for JSON alone. In a query and a form a name that comes twice may be one item or two, depending on the server, so there `maxItems` is an error.
 
 Without `maxItems` a caller can put several operations into one call to a vendor that takes them in bulk. Each of them passes the rules, but they are one call for `calls` and in the log.
