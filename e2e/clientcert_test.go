@@ -74,15 +74,15 @@ func TestClientCertificate(t *testing.T) {
 				t.Errorf("an open connection got %s", a.body)
 			}
 
-			// A pair that does not fit is not sent, and nothing quotes it. An open connection does not help.
-			w.bankKeys(leaf{first.cert, second.key})
-			p.ok("operator", "refresh", "bank")
+			// Once the secret is gone nothing is sent, not by the open connection either.
+			w.remove("bank")
+			p.fails("", "operator", "refresh", "bank")
 			p.get(bankHost, "/accounts/1").want(t, 502, "not-sent", "credential-unavailable")
 			v.expect(t, 4)
 
-			// Nor does it once the secret is gone.
-			w.remove("bank")
-			p.fails("", "operator", "refresh", "bank")
+			// Nor is a pair that does not fit, and nothing quotes it.
+			w.bankKeys(leaf{first.cert, second.key})
+			p.ok("operator", "refresh", "bank")
 			p.get(bankHost, "/accounts/1").want(t, 502, "not-sent", "credential-unavailable")
 			v.expect(t, 4)
 
