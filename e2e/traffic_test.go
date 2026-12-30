@@ -438,25 +438,37 @@ func TestBinaryAnswersWithoutEnd(t *testing.T) {
 // A file passes in parts, not from memory.
 func TestLargeFile(t *testing.T) {
 	w := newWorld(t)
-	const size = 48 << 20
+	const small, large = 8 << 20, 48 << 20
 	chunk := make([]byte, 64<<10)
 	_, _ = rand.NewChaCha8([32]byte{1}).Read(chunk)
-	w.vendor(apiHost, func(rw http.ResponseWriter, _ *http.Request) {
+	w.vendor(apiHost, func(rw http.ResponseWriter, r *http.Request) {
+		size := small
+		if r.URL.Path == "/v1/2" {
+			size = large
+		}
 		rw.Header().Set("Content-Type", "audio/mpeg")
 		for range size / len(chunk) {
 			_, _ = rw.Write(chunk)
 		}
 	})
-	p := w.start(options{spec: strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg], maxBytes: "+strconv.Itoa(size)+"}\n", 1)})
-	before := p.peakMemory()
-	res := must(p.client().Do(p.request(ask{method: "GET", host: apiHost, uri: "/v1/1"})))
-	h := sha256.New()
-	n := must(io.Copy(h, res.Body))
-	res.Body.Close()
-	if want := sha256.Sum256(bytes.Repeat(chunk, size/len(chunk))); n != size || !bytes.Equal(h.Sum(nil), want[:]) {
-		t.Fatalf("got %d bytes", n)
+	p := w.start(options{spec: strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg], maxBytes: "+strconv.Itoa(large)+"}\n", 1)})
+	get := func(uri string, size int) {
+		t.Helper()
+		res := must(p.client().Do(p.request(ask{method: "GET", host: apiHost, uri: uri})))
+		defer res.Body.Close()
+		h := sha256.New()
+		n := must(io.Copy(h, res.Body))
+		if want := sha256.Sum256(bytes.Repeat(chunk, size/len(chunk))); n != int64(size) || !bytes.Equal(h.Sum(nil), want[:]) {
+			t.Fatalf("got %d bytes", n)
+		}
 	}
-	if grew := p.peakMemory() - before; grew > size/2 {
+	// The first file brings the process to what any file takes, which the race detector multiplies.
+	get("/v1/1", small)
+	before := p.peakMemory()
+	get("/v1/2", large)
+	grew := p.peakMemory() - before
+	t.Logf("memory grew by %d MiB", grew>>20)
+	if grew > (large-small)/2 {
 		t.Errorf("memory grew by %d MiB", grew>>20)
 	}
 }
