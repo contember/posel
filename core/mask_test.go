@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // parts gives one part per read.
@@ -63,6 +64,35 @@ func TestFileReaderHoldsTheLongestSpelling(t *testing.T) {
 		src := parts{[]byte(spelling[:at]), []byte(spelling[at:])}
 		if got, err := io.ReadAll(newFileReader(&src, []string{secret}, func() {})); !errors.Is(err, errSuspect) || len(got) > 0 {
 			t.Fatalf("split at %d: %q %v", at, got, err)
+		}
+	}
+}
+
+// A file that breaks off passes nothing of a credential, wherever it breaks and whether the error comes with the bytes.
+func TestBrokenFileKeepsTheCredential(t *testing.T) {
+	for _, secret := range []string{"s3cr3t/key+0123456789=", strings.Repeat("k3y-", 50)} {
+		before := strings.Repeat("\xff", 9000)
+		file := before + secret + strings.Repeat("\xfe", 14000)
+		for _, last := range []error{io.ErrUnexpectedEOF, errTooLarge, io.EOF} {
+			tail := newFileReader(nil, []string{secret}, nil).(*fileReader).tail
+			for size := len(before); size <= len(file); size++ {
+				// Where the credential itself is cut, and where the part that stays back begins inside it.
+				if past := size - len(before); past > len(secret)+5 && (past < tail-5 || past > tail+len(secret)+5) {
+					continue
+				}
+				got, _ := io.ReadAll(newFileReader(io.NopCloser(iotest.DataErrReader(io.MultiReader(strings.NewReader(file[:size]), iotest.ErrReader(last)))), []string{secret}, func() {}))
+				if whole := size >= len(before)+len(secret); (whole || last != io.EOF) && len(got) > len(before) {
+					t.Fatalf("%v after %d bytes: %d passed, %q", last, size, len(got), got[len(before):min(len(got), len(before)+30)])
+				}
+			}
+		}
+	}
+	// Nor when a number that the mask does not read to its end comes after its beginning.
+	secret := strings.Repeat("s3cr3t/key", 20)
+	file := strings.Repeat("\xff", 20000) + strings.Replace(secret, "/", "&#"+strings.Repeat("0", 60)+"47;", 1) + strings.Repeat("\xfe", 20000)
+	for _, src := range []io.Reader{strings.NewReader(file), iotest.HalfReader(strings.NewReader(file))} {
+		if got, err := io.ReadAll(newFileReader(io.NopCloser(src), []string{secret}, func() {})); !errors.Is(err, errSuspect) || len(got) > 20000 {
+			t.Errorf("%d %v", len(got), err)
 		}
 	}
 }

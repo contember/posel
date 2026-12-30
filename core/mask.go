@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"html"
 	"io"
 	"regexp"
 	"slices"
@@ -39,9 +38,8 @@ const (
 
 // spelled finds the secret at the start of data, whatever mix of escapes spells it, and says how much of data it takes;
 // 0 when it is not there. More says that it may be there once more of the data has come, over that a number in HTML is
-// longer than the mask looks, so nobody knows. In a file an entity stands only for what it means, and
-// such a number counts only at the start of data, whatever the secret: where a file ends says nothing about a secret.
-func spelled(data []byte, secret string, file bool) (length int, more, over bool) {
+// longer than the mask looks, so nobody knows.
+func spelled(data []byte, secret string) (length int, more, over bool) {
 	type place struct{ data, secret int }
 	places := []place{{}}
 	for i := 0; i < len(places); i++ {
@@ -71,13 +69,8 @@ func spelled(data []byte, secret string, file bool) (length int, more, over bool
 		more = more || cut
 		if text == "&" {
 			length, cut, long := anyEntity(rest[taken:])
-			more, over = more || cut, over || long && (!file || at.data == 0)
-			if length > 0 && file {
-				name := "&" + string(rest[taken:taken+length])
-				if means := html.UnescapeString(name); means != name && strings.HasPrefix(want, means) {
-					step(taken+length, len(means))
-				}
-			} else if length > 0 {
+			more, over = more || cut, over || long
+			if length > 0 {
 				_, size := utf8.DecodeRuneInString(want)
 				step(taken+length, size)
 			}
@@ -162,17 +155,17 @@ func mayStart(c byte, secret string) bool {
 
 // maskBytes overwrites every secret with asterisks of the same length, so Content-Length stays true.
 func maskBytes(data []byte, secrets []string) (found, suspect bool) {
-	return maskFrom(data, len(data), secrets, false)
+	return maskFrom(data, len(data), secrets)
 }
 
 // maskFrom overwrites those that start before end. What is suspect must not be passed on.
-func maskFrom(data []byte, end int, secrets []string, file bool) (found, suspect bool) {
+func maskFrom(data []byte, end int, secrets []string) (found, suspect bool) {
 	for _, s := range secrets {
 		for i := 0; i < end; i++ {
 			if !mayStart(data[i], s) {
 				continue
 			}
-			n, _, over := spelled(data[i:], s, file)
+			n, _, over := spelled(data[i:], s)
 			if suspect = suspect || over; n > 0 {
 				found = true
 				for j := range n {
@@ -222,47 +215,20 @@ func (t *textReader) Read(p []byte) (int, error) {
 
 func isText(b []byte) bool { return utf8.Valid(b) && bytes.IndexByte(b, 0) < 0 }
 
-// boundedReader ends with an error, never with a shorter file, when there is more than left.
-type boundedReader struct {
-	io.ReadCloser
-	left int64
-}
-
-func (b *boundedReader) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if b.left -= int64(n); b.left < 0 {
-		return 0, errTooLarge
-	}
-	return n, err
-}
-
 // maskReader masks a stream. It holds back only bytes that may be the start of a secret, so events of a stream pass
 // at once.
 type maskReader struct {
 	src     io.ReadCloser
 	secrets []string
 	onFound func()
-	// file ends at a credential: with asterisks in it, it would be damaged and nobody would know.
-	file bool
-	// tail is what stays back of a file until more has come, always the same whatever the bytes are.
-	tail  int
-	ready []byte
-	held  []byte
-	err   error
-	buf   []byte
+	ready   []byte
+	held    []byte
+	err     error
+	buf     []byte
 }
 
 func newMaskReader(src io.ReadCloser, secrets []string, onFound func()) io.ReadCloser {
 	return &maskReader{src: src, secrets: secrets, onFound: onFound, buf: make([]byte, 32<<10)}
-}
-
-// newFileReader looks for the credentials in bytes that are not text.
-func newFileReader(src io.ReadCloser, secrets []string, onFound func()) io.ReadCloser {
-	longest := 0
-	for _, s := range secrets {
-		longest = max(longest, len(s))
-	}
-	return &maskReader{src: src, secrets: secrets, onFound: onFound, file: true, tail: longestEscape * longest, buf: make([]byte, 32<<10)}
 }
 
 func (m *maskReader) Read(p []byte) (int, error) {
@@ -272,7 +238,7 @@ func (m *maskReader) Read(p []byte) (int, error) {
 		}
 		n, err := m.src.Read(m.buf)
 		m.err = err
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, errSuspect) && !errors.Is(err, errTooLarge) {
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, errSuspect) {
 			// Go's text may quote what the vendor sent.
 			m.err = errAnswerBroken
 		}
@@ -285,11 +251,11 @@ func (m *maskReader) Read(p []byte) (int, error) {
 			// A stream cut inside a credential must not deliver the first part of it.
 			data = data[:len(data)-m.partial(data)]
 		}
-		found, suspect := maskFrom(data, len(data)-keep, m.secrets, m.file)
+		found, suspect := maskFrom(data, len(data)-keep, m.secrets)
 		if found {
 			m.onFound()
 		}
-		if suspect || found && m.file {
+		if suspect {
 			m.err, m.held = errSuspect, nil
 			continue
 		}
@@ -301,18 +267,15 @@ func (m *maskReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// partial is the length of the longest end of data that may begin a secret, in a file of any end that could.
+// partial is the length of the longest end of data that may begin a secret.
 func (m *maskReader) partial(data []byte) int {
-	if m.file {
-		return min(m.tail, len(data))
-	}
 	longest := 0
 	for _, s := range m.secrets {
 		for i := max(0, len(data)-longestEscape*len(s)); i < len(data)-longest; i++ {
 			if !mayStart(data[i], s) {
 				continue
 			}
-			if _, more, _ := spelled(data[i:], s, false); more {
+			if _, more, _ := spelled(data[i:], s); more {
 				longest = len(data) - i
 				break
 			}
