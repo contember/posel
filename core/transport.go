@@ -28,6 +28,7 @@ type transport struct {
 	auths    []Auth
 	refusals []int
 	types    []string
+	binary   *BinaryAnswers
 	// A write never uses an idle connection. The vendor may be closing it at that moment, and the outcome would be
 	// unknown for no reason.
 	reads, writes *http.Transport
@@ -50,7 +51,7 @@ func newTransport(ctx *Context, u *Upstream, credentials []json.RawMessage) (*tr
 	if u.AnswerTimeout != nil {
 		timeout = time.Duration(*u.AnswerTimeout)
 	}
-	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
+	t := &transport{app: ctx.App, origin: origin, refusals: u.Refusals, types: u.AnswerTypes, binary: u.BinaryAnswers, timeout: timeout, reads: ctx.App.Network.newTransport(true), writes: ctx.App.Network.newTransport(false)}
 	owners := map[string]bool{}
 	for _, raw := range credentials {
 		auth, err := load[Auth](ctx, "auth", raw)
@@ -65,6 +66,9 @@ func newTransport(ctx *Context, u *Upstream, credentials []json.RawMessage) (*tr
 		}
 		t.auths = append(t.auths, auth)
 		if reader, ok := auth.(AnswerReader); ok {
+			if t.binary != nil {
+				return nil, errors.New("binaryAnswers: a module of auth reads the answers as text")
+			}
 			t.readers = append(t.readers, reader)
 		}
 		if certificate, ok := auth.(TLSAuth); ok {
@@ -230,22 +234,36 @@ var refusesCertificate = map[string]bool{
 // the mask does not know, and the application has no use for it.
 var answered = []string{"Content-Type", "Content-Length", "Content-Language", "Date", "Etag", "Last-Modified", "Retry-After"}
 
-// shown says whether the application gets the body of an answer with this header.
-func (t *transport) shown(h http.Header) bool {
+// answerType is the one type that every reader takes from this header, or nothing.
+func answerType(h http.Header) string {
 	types := h.Values("Content-Type")
 	if len(types) != 1 {
-		return false
+		return ""
 	}
 	name, parameters, err := mime.ParseMediaType(types[0])
 	// A star is the second way to write a parameter, which readers do not agree on.
 	if err != nil || strings.Contains(types[0], "*") || !slices.Contains([]string{"", "utf-8", "us-ascii"}, strings.ToLower(parameters["charset"])) {
-		return false
+		return ""
 	}
+	return name
+}
+
+// shown says whether the application gets the body of an answer with this header.
+func (t *transport) shown(h http.Header) bool {
+	name := answerType(h)
 	return name == "application/json" || strings.HasPrefix(name, "application/") && strings.HasSuffix(name, "+json") || slices.Contains(t.types, name)
+}
+
+// isFile says whether the answer is a file that passes as bytes. An error is never one.
+func (t *transport) isFile(res *http.Response) bool {
+	return t.binary != nil && res.StatusCode == http.StatusOK && slices.Contains(t.binary.Types, answerType(res.Header))
 }
 
 // answerWithheld is the reason beside `answered` when the application gets no body.
 const answerWithheld = "answer-withheld"
+
+// answerTooLarge is the reason for an answer over its limit.
+const answerTooLarge = "answer-too-large"
 
 // maxReadAnswer bounds an answer that a module must see whole.
 const maxReadAnswer = 1 << 20
@@ -269,6 +287,9 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
 		return fail("answer-encoded")
 	}
+	if t.isFile(res) && res.ContentLength > t.binary.MaxBytes {
+		return fail(answerTooLarge)
+	}
 	outcome = Unknown
 	if t.readers != nil {
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxReadAnswer+1))
@@ -278,7 +299,7 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 		case err != nil:
 			return fail("answer-cut")
 		case len(body) > maxReadAnswer:
-			return fail("answer-too-large")
+			return fail(answerTooLarge)
 		}
 		// From here on the limit must not take away an answer that is already here.
 		if !limit.Stop() {
@@ -332,14 +353,17 @@ func (t *transport) pass(call *Call, res *http.Response) {
 			}
 		}
 	}
-	shown := t.readers != nil || t.shown(res.Header)
+	file, shown := t.isFile(res), t.readers != nil || t.shown(res.Header)
 	res.Header = header
 	// No body is no secret, so its lack needs no word.
 	if res.ContentLength == 0 || call.Method == http.MethodHead || res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotModified {
 		return
 	}
-	if shown {
+	if shown || file {
 		body := newMaskReader(&textReader{ReadCloser: res.Body}, secrets, found)
+		if file {
+			body = newFileReader(&boundedReader{res.Body, t.binary.MaxBytes}, secrets, found)
+		}
 		first := make([]byte, firstPart)
 		n, err := body.Read(first)
 		if !errors.Is(err, errSuspect) {

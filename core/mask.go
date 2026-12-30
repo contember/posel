@@ -182,6 +182,8 @@ var (
 	errAnswerBroken = errors.New("the vendor's answer broke off")
 	// errSuspect is an answer in which the mask could overlook a credential.
 	errSuspect = errors.New("the vendor's answer cannot be checked for credentials")
+	// errTooLarge is a file that went on after its limit.
+	errTooLarge = errors.New("the vendor's answer is too large")
 )
 
 // textReader passes UTF-8 without a zero byte. In UTF-16 or a national encoding, which an answer may use without saying
@@ -213,20 +215,41 @@ func (t *textReader) Read(p []byte) (int, error) {
 
 func isText(b []byte) bool { return utf8.Valid(b) && bytes.IndexByte(b, 0) < 0 }
 
+// boundedReader ends with an error, never with a shorter file, when there is more than left.
+type boundedReader struct {
+	io.ReadCloser
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if b.left -= int64(n); b.left < 0 {
+		return 0, errTooLarge
+	}
+	return n, err
+}
+
 // maskReader masks a stream. It holds back only bytes that may be the start of a secret, so events of a stream pass
 // at once.
 type maskReader struct {
 	src     io.ReadCloser
 	secrets []string
 	onFound func()
-	ready   []byte
-	held    []byte
-	err     error
-	buf     []byte
+	// file ends at a credential: with asterisks in it, it would be damaged and nobody would know.
+	file  bool
+	ready []byte
+	held  []byte
+	err   error
+	buf   []byte
 }
 
 func newMaskReader(src io.ReadCloser, secrets []string, onFound func()) io.ReadCloser {
 	return &maskReader{src: src, secrets: secrets, onFound: onFound, buf: make([]byte, 32<<10)}
+}
+
+// newFileReader looks for the credentials in bytes that are not text.
+func newFileReader(src io.ReadCloser, secrets []string, onFound func()) io.ReadCloser {
+	return &maskReader{src: src, secrets: secrets, onFound: onFound, file: true, buf: make([]byte, 32<<10)}
 }
 
 func (m *maskReader) Read(p []byte) (int, error) {
@@ -236,7 +259,7 @@ func (m *maskReader) Read(p []byte) (int, error) {
 		}
 		n, err := m.src.Read(m.buf)
 		m.err = err
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, errSuspect) {
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, errSuspect) && !errors.Is(err, errTooLarge) {
 			// Go's text may quote what the vendor sent.
 			m.err = errAnswerBroken
 		}
@@ -253,7 +276,7 @@ func (m *maskReader) Read(p []byte) (int, error) {
 		if found {
 			m.onFound()
 		}
-		if suspect {
+		if suspect || found && m.file {
 			m.err, m.held = errSuspect, nil
 			continue
 		}

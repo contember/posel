@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -317,6 +318,114 @@ func TestAnswerTypes(t *testing.T) {
 	}
 	if !strings.Contains(p.log.String(), `"reason":"answer-withheld"`) {
 		t.Error("the log does not say it")
+	}
+}
+
+// A file of a named type passes byte by byte. One that is too large or has a credential in it never looks whole.
+func TestBinaryAnswers(t *testing.T) {
+	w := newWorld(t)
+	const limit = 200_000
+	spec := strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg], maxBytes: "+strconv.Itoa(limit)+"}\n", 1)
+	key := strings.TrimSpace(string(must(os.ReadFile(w.path("secrets/api")))))
+	noise := func(size int) string {
+		b := make([]byte, size)
+		_, _ = rand.NewChaCha8([32]byte{1}).Read(b)
+		return "ID3\x04\x00\xff\xfb" + string(b[7:])
+	}
+	var status int
+	var kind, body string
+	var announced bool
+	w.vendor(apiHost, func(rw http.ResponseWriter, _ *http.Request) {
+		if kind == "" {
+			rw.Header()["Content-Type"] = nil
+		} else {
+			rw.Header().Set("Content-Type", kind)
+		}
+		if announced {
+			rw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		}
+		rw.WriteHeader(status)
+		_ = http.NewResponseController(rw).Flush()
+		_, _ = io.WriteString(rw, body)
+	})
+	p := w.start(options{spec: spec})
+	inside := func(at int, what string) string {
+		file := noise(limit)
+		return file[:at] + what + file[at+len(what):]
+	}
+	const whole, withheld, broken, refused = "whole", "withheld", "broken", "refused"
+	for name, c := range map[string]struct {
+		status    int
+		kind      string
+		body      string
+		announced bool
+		want      string
+	}{
+		"a file":                                 {200, "audio/mpeg", noise(1000), true, whole},
+		"zero bytes alone":                       {200, "audio/mpeg", strings.Repeat("\x00", 1000), true, whole},
+		"a file up to the limit":                 {200, "audio/mpeg", noise(limit), true, whole},
+		"one of unknown length up to the limit":  {200, "audio/mpeg", noise(limit), false, whole},
+		"a file over the limit":                  {200, "audio/mpeg", noise(limit + 1), true, refused},
+		"one of unknown length over the limit":   {200, "audio/mpeg", noise(limit + 1), false, broken},
+		"an unnamed type":                        {200, "audio/wav", noise(1000), true, withheld},
+		"bytes of no type":                       {200, "", noise(1000), true, withheld},
+		"bytes that say they are JSON":           {200, "application/json", noise(1000), true, withheld},
+		"an error with bytes":                    {500, "audio/mpeg", noise(1000), true, withheld},
+		"a credential at the start":              {200, "audio/mpeg", inside(100, key), true, withheld},
+		"a credential further on":                {200, "audio/mpeg", inside(150_000, key), true, broken},
+		"a credential across two parts":          {200, "audio/mpeg", inside(4*32<<10-len(key)/2, key), true, broken},
+		"a credential escaped for a URL":         {200, "audio/mpeg", inside(150_000, url.QueryEscape(key)), true, broken},
+		"a credential escaped for HTML":          {200, "audio/mpeg", inside(150_000, strings.NewReplacer("+", "&plus;", "/", "&#47;", "=", "&equals;").Replace(key)), true, broken},
+		"a credential escaped for JSON":          {200, "audio/mpeg", inside(150_000, fmt.Sprintf("\\u%04x", key[0])+key[1:]), true, broken},
+		"a credential at the very end":           {200, "audio/mpeg", inside(limit-len(key), key), true, broken},
+		"the beginning of a credential, no more": {200, "audio/mpeg", inside(limit-len(key)+1, key[:len(key)-1]), true, whole},
+	} {
+		status, kind, body, announced = c.status, c.kind, c.body, c.announced
+		a := p.get(apiHost, "/v1/1")
+		var fine bool
+		switch c.want {
+		case whole:
+			fine = a.err == nil && a.status == 200 && a.result == "answered" && a.reason == "" && a.body == c.body && a.header.Get("Content-Type") == "audio/mpeg"
+		case withheld:
+			fine = a.err == nil && a.status == c.status && a.result == "answered" && a.reason == "answer-withheld" && a.body == ""
+		case broken:
+			fine = a.err != nil && !strings.Contains(a.body, key) && !strings.Contains(a.body, "***")
+		case refused:
+			fine = a.err == nil && a.result == "maybe-sent" && a.reason == "answer-too-large"
+		}
+		if !fine {
+			t.Errorf("%s: not %s: %d %s %s, %d bytes, %v", name, c.want, a.status, a.result, a.reason, len(a.body), a.err)
+		}
+	}
+	eventually(t, "the log tells both kinds of a file over the limit", func() bool { return strings.Count(p.log.String(), `"reason":"answer-too-large"`) == 2 })
+	if !strings.Contains(p.log.String(), "a vendor echoed a credential") {
+		t.Error("the echo is not in the log")
+	}
+}
+
+// A file passes in parts, not from memory.
+func TestLargeFile(t *testing.T) {
+	w := newWorld(t)
+	const size = 48 << 20
+	chunk := make([]byte, 64<<10)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(chunk)
+	w.vendor(apiHost, func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "audio/mpeg")
+		for range size / len(chunk) {
+			_, _ = rw.Write(chunk)
+		}
+	})
+	p := w.start(options{spec: strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg], maxBytes: "+strconv.Itoa(size)+"}\n", 1)})
+	before := p.peakMemory()
+	res := must(p.client().Do(p.request(ask{method: "GET", host: apiHost, uri: "/v1/1"})))
+	h := sha256.New()
+	n := must(io.Copy(h, res.Body))
+	res.Body.Close()
+	if want := sha256.Sum256(bytes.Repeat(chunk, size/len(chunk))); n != size || !bytes.Equal(h.Sum(nil), want[:]) {
+		t.Fatalf("got %d bytes", n)
+	}
+	if grew := p.peakMemory() - before; grew > size/2 {
+		t.Errorf("memory grew by %d MiB", grew>>20)
 	}
 }
 

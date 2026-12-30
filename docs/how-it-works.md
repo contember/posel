@@ -334,6 +334,21 @@ The host of `url` must be among those that the bootstrap allows. For the token, 
 
 See `examples/service-account.yaml`.
 
+## Files in answers
+
+`binaryAnswers: {types: [audio/mpeg], maxBytes: 67108864}` of an upstream lets the application download files of these types. Without it no body passes that is not text.
+
+- `types` are exact and come from a fixed list: `application/pdf`, `audio/mpeg`, `audio/wav`, `image/jpeg` and `image/png`. Text and `application/octet-stream`, which says nothing about the content, are not on it. A type cannot be in `answerTypes` as well.
+- Only an answer with the status 200 is a file. An error of the vendor passes as text or not at all.
+- `maxBytes` has no default. A file that announces more ends the call as `maybe-sent`, `answer-too-large`. One that does not announce its length and goes on after the limit breaks off, so the application's client reports an error and never a shorter file. The log has the same reason.
+- Posel streams a file and holds about 100 KiB of it in memory, whatever its size.
+- Posel looks for the credentials in the bytes as it does in text. It never writes asterisks into a file, because nobody would know that the file is damaged. A credential in the first part withholds the body, a later one breaks the answer off. The log says that the vendor echoed a credential.
+- What Posel cannot see in a file is in [Limits](#limits). Name only what the application reads, and only for a vendor that has no reason to put a credential into its files.
+- Requests stay text, apart from the files of a multipart body.
+- It cannot stand beside a module of `auth` that verifies the answers.
+
+An older Posel refuses a spec with `binaryAnswers`. Before you go back to one, apply a spec without it.
+
 ## Running it
 
 `Dockerfile` builds an image with the binary, CA certificates and nothing else: no shell, no root. It needs no writable disk when the state is a table. Give it the bootstrap at `/etc/posel/posel.yaml` or another `--config`. A published version is never replaced: a new image has a new tag.
@@ -356,7 +371,8 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
 - Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type never passes.
-- A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body, and binary bodies do not pass at all.
+- A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body. Binary bodies pass only as [files](#files-in-answers).
+- In a file the mask knows the same spellings of a credential as in text and no others. A file may also hold a credential compressed, in UTF-16 or as a picture of it. In text none of these pass; in a file they do, and nobody learns of it.
 - Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
 - A JSON body has at most 10,000 values and names of at most 256 bytes, a form or a multipart body at most 1,000 fields or parts. A body may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.

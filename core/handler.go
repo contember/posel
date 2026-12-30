@@ -112,6 +112,9 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	}
 	if err := deliver(ctx, w, res); err != nil {
 		d.broken = "answer-broken"
+		if errors.Is(err, errTooLarge) {
+			d.broken = answerTooLarge
+		}
 		if ctx.Err() != nil {
 			d.broken = CutReason(ctx)
 		}

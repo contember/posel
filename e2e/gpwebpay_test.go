@@ -656,3 +656,19 @@ grants:
 		}
 	}
 }
+
+// The module reads the whole answer as text, so files cannot pass beside it.
+func TestSignedAnswersAreNoFiles(t *testing.T) {
+	w := newWorld(t)
+	good := w.cardSpec("")
+	p := w.controller(options{})
+	p.ok("deployer", "validate", "-f", w.file("good.yaml", good))
+	from := "    body: {module: gpwebpay}\n"
+	if !strings.Contains(good, from) {
+		t.Fatal("nothing to change")
+	}
+	bad := w.file("bad.yaml", strings.Replace(good, from, from+"    binaryAnswers: {types: [application/pdf], maxBytes: 10}\n", 1))
+	if out, err := p.ctl("deployer", "validate", "-f", bad); err == nil || !strings.Contains(out, "binaryAnswers") {
+		t.Errorf("%v %s", err, out)
+	}
+}
