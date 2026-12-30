@@ -369,6 +369,8 @@ func (t *transport) pass(call *Call, res *http.Response) {
 	}
 	file, shown := t.isFile(res), t.readers != nil || t.shown(res.Header)
 	res.Header = header
+	// Without its type the application would guess what the file is.
+	file = file && header.Get("Content-Type") != ""
 	// No body is no secret, so its lack needs no word.
 	if res.ContentLength == 0 || call.Method == http.MethodHead || res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotModified {
 		return

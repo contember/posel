@@ -135,6 +135,7 @@ func TestSpecIsStrict(t *testing.T) {
 		"binary answer in text":     {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {types: [text/plain], maxBytes: 10}", "text/plain"},
 		"binary answer of any kind": {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {types: ['audio/*'], maxBytes: 10}", "audio/*"},
 		"binary answer unknown":     {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {types: [application/octet-stream], maxBytes: 10}", "octet-stream"},
+		"binary answer in a PDF":    {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {types: [application/pdf], maxBytes: 10}", "application/pdf"},
 		"binary answer, no limit":   {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg]}", "maxBytes"},
 		"binary answer, no type":    {"    body: {module: json}", "    body: {module: json}\n    binaryAnswers: {maxBytes: 10}", "types"},
 		"one type as text and file": {"    body: {module: json}", "    body: {module: json}\n    answerTypes: [audio/mpeg]\n    binaryAnswers: {types: [audio/mpeg], maxBytes: 10}", "as well"},

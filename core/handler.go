@@ -244,6 +244,6 @@ func (a *App) logCall(d *Decision, rec *recorder, f *Failure, took time.Duration
 	}
 	a.log.Info("call", fields...)
 	if d.masked {
-		a.log.Error("a vendor echoed a credential; it was masked", "upstream", d.Upstream, "call", d.CallID)
+		a.log.Error("a vendor echoed a credential; it did not get to the caller", "upstream", d.Upstream, "call", d.CallID)
 	}
 }

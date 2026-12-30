@@ -62,9 +62,9 @@ type BinaryAnswers struct {
 	MaxBytes int64    `json:"maxBytes"`
 }
 
-// binaryTypes are the types an upstream may name as binary. In a type that is text, or that says nothing about its
-// content, a vendor could spell a credential in an encoding that the mask does not read.
-var binaryTypes = []string{"application/pdf", "audio/mpeg", "audio/wav", "image/jpeg", "image/png"}
+// binaryTypes are the types an upstream may name as binary. The list guards against a mistake, not against a vendor:
+// nobody checks that the bytes are what the type says. A document, whose text is compressed, is not on it.
+var binaryTypes = []string{"audio/mpeg", "audio/wav", "image/jpeg", "image/png"}
 
 func (b *BinaryAnswers) check() error {
 	if len(b.Types) == 0 || b.MaxBytes < 1 {

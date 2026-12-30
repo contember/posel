@@ -338,13 +338,16 @@ See `examples/service-account.yaml`.
 
 `binaryAnswers: {types: [audio/mpeg], maxBytes: 67108864}` of an upstream lets the application download files of these types. Without it no body passes that is not text.
 
-- `types` are exact and come from a fixed list: `application/pdf`, `audio/mpeg`, `audio/wav`, `image/jpeg` and `image/png`. Text and `application/octet-stream`, which says nothing about the content, are not on it. A type cannot be in `answerTypes` as well.
+- `types` are exact and come from a fixed list: `audio/mpeg`, `audio/wav`, `image/jpeg` and `image/png`. Text, `application/octet-stream` and documents such as PDF, whose text is compressed, are not on it. A type cannot be in `answerTypes` as well. Posel believes the type the vendor states and does not look whether the bytes are of it.
 - Only an answer with the status 200 is a file. An error of the vendor passes as text or not at all.
 - `maxBytes` has no default. A file that announces more ends the call as `maybe-sent`, `answer-too-large`. One that does not announce its length and goes on after the limit breaks off, so the application's client reports an error and never a shorter file. The log has the same reason.
 - A file must say where it ends, by its length or in chunks. One that ends with the connection looks the same when it was cut, so the call ends as `maybe-sent`, `answer-without-end`.
 - A file that does not pass changes nothing for a daily limit: the vendor answered 200, so the call counts as done.
-- Posel streams a file and holds about 100 KiB of it in memory, whatever its size.
-- Posel looks for the credentials in the bytes as it does in text. It never writes asterisks into a file, because nobody would know that the file is damaged. A credential in the first part withholds the body, a later one breaks the answer off. The log says that the vendor echoed a credential.
+- Posel streams a file. It holds about 100 KiB of it in memory, and 90 times the length of the longest credential on top.
+- Posel looks for the credentials in the bytes in the spellings it knows from text. It never writes asterisks into a file, because nobody would know that the file is damaged. A credential in the first part withholds the body, a later one breaks the answer off, without the last bytes before it. The log says that the vendor echoed a credential.
+- In a file an HTML entity counts for the character it means, and the part that waits for more always has the same length. So where a file is cut or ends says nothing about a credential.
+- A credential of a few characters, such as a short name in `basic`, can be in a file by chance. Such a file never passes.
+- Set `calls.atOnce` as well: to look through a file costs time of the processor.
 - What Posel cannot see in a file is in [Limits](#limits). Name only what the application reads, and only for a vendor that has no reason to put a credential into its files.
 - Requests stay text, apart from the files of a multipart body.
 - It cannot stand beside a module of `auth` that verifies the answers.
@@ -374,7 +377,7 @@ Then it has up to 9 seconds more: 2 for the last answers, 2 for management and 5
 - An identity token can be replayed until it expires. `maxLifetime` of the trust bounds that; the default is 10 minutes.
 - Masking covers a credential as it is and with any of its characters escaped for JSON, a URL or HTML. A vendor that wants to give the credential away in another form can. Therefore only a body in JSON reaches the application. An upstream whose vendor answers in another format names it: `answerTypes: [application/xml]`. Name only what the application reads. A body without a type never passes.
 - A passed body is text in UTF-8 without a zero byte, whatever its header says: in another encoding the mask would find nothing. A body that breaks this at its start is withheld. One that breaks it later ends there, as an answer that breaks off. So the status of an answer goes out with the first part of its body. Binary bodies pass only as [files](#files-in-answers).
-- In a file the mask knows the same spellings of a credential as in text and no others. A file may also hold a credential compressed, in UTF-16 or as a picture of it. In text none of these pass; in a file they do, and nobody learns of it.
+- In a file the mask knows the same spellings of a credential as in text and no others. A file may also hold a credential compressed, in UTF-16 or as a picture of it. In text such bytes do not pass, unless the vendor writes them in base64; in a file they do, and nobody learns of it.
 - Of the vendor's headers the application gets `Content-Type`, `Content-Length`, `Content-Language`, `Date`, `ETag`, `Last-Modified` and `Retry-After`.
 - Compressed answers are refused, because a credential in one could not be masked.
 - A JSON body has at most 10,000 values and names of at most 256 bytes, a form or a multipart body at most 1,000 fields or parts. A body may have 64 KiB unless the upstream sets `maxBody`. The whole body is read before the call is sent.
