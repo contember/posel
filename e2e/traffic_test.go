@@ -389,7 +389,7 @@ func TestBinaryAnswers(t *testing.T) {
 		case withheld:
 			fine = a.err == nil && a.status == c.status && a.result == "answered" && a.reason == "answer-withheld" && a.body == ""
 		case broken:
-			fine = a.err != nil && !strings.Contains(a.body, key) && !strings.Contains(a.body, "***")
+			fine = a.err != nil && a.status == 200 && a.result == "answered" && !strings.Contains(a.body, key) && !strings.Contains(a.body, "***")
 		case refused:
 			fine = a.err == nil && a.result == "maybe-sent" && a.reason == "answer-too-large"
 		}
@@ -401,6 +401,38 @@ func TestBinaryAnswers(t *testing.T) {
 	if !strings.Contains(p.log.String(), "a vendor echoed a credential") {
 		t.Error("the echo is not in the log")
 	}
+}
+
+// A file that ends with the connection may have been cut, and a HEAD asks for no file at all.
+func TestBinaryAnswersWithoutEnd(t *testing.T) {
+	w := newWorld(t)
+	w.vendor(apiHost, func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			rw.Header().Set("Content-Type", "audio/mpeg")
+			rw.Header().Set("Content-Length", "5000")
+			return
+		}
+		connection, out, err := http.NewResponseController(rw).Hijack()
+		if err != nil {
+			panic(err)
+		}
+		defer connection.Close()
+		length := ""
+		if r.URL.Path == "/v1/2" {
+			length = "Content-Length: 500\r\n"
+		}
+		_, _ = out.WriteString("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n" + length + "Connection: close\r\n\r\n" + strings.Repeat("\xff", 100))
+		_ = out.Flush()
+	})
+	spec := strings.Replace(w.apiSpec(""), "    body: {module: json}\n", "    body: {module: json}\n    binaryAnswers: {types: [audio/mpeg], maxBytes: 1000}\n", 1)
+	p := w.start(options{spec: spec + "  head: {principal: web, upstream: api, method: HEAD, path: \"/v1/{id}\"}\n"})
+	if a := p.get(apiHost, "/v1/1"); a.result != "maybe-sent" || a.reason != "answer-without-end" {
+		t.Errorf("no length: %s", a)
+	}
+	if a := p.get(apiHost, "/v1/2"); a.status != 200 || a.err == nil {
+		t.Errorf("shorter than announced: %s", a)
+	}
+	p.call(ask{method: "HEAD", host: apiHost, uri: "/v1/1"}).want(t, 200, "answered", "")
 }
 
 // A file passes in parts, not from memory.

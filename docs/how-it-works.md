@@ -341,6 +341,8 @@ See `examples/service-account.yaml`.
 - `types` are exact and come from a fixed list: `application/pdf`, `audio/mpeg`, `audio/wav`, `image/jpeg` and `image/png`. Text and `application/octet-stream`, which says nothing about the content, are not on it. A type cannot be in `answerTypes` as well.
 - Only an answer with the status 200 is a file. An error of the vendor passes as text or not at all.
 - `maxBytes` has no default. A file that announces more ends the call as `maybe-sent`, `answer-too-large`. One that does not announce its length and goes on after the limit breaks off, so the application's client reports an error and never a shorter file. The log has the same reason.
+- A file must say where it ends, by its length or in chunks. One that ends with the connection looks the same when it was cut, so the call ends as `maybe-sent`, `answer-without-end`.
+- A file that does not pass changes nothing for a daily limit: the vendor answered 200, so the call counts as done.
 - Posel streams a file and holds about 100 KiB of it in memory, whatever its size.
 - Posel looks for the credentials in the bytes as it does in text. It never writes asterisks into a file, because nobody would know that the file is damaged. A credential in the first part withholds the body, a later one breaks the answer off. The log says that the vendor echoed a credential.
 - What Posel cannot see in a file is in [Limits](#limits). Name only what the application reads, and only for a vendor that has no reason to put a credential into its files.

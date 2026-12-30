@@ -259,6 +259,19 @@ func (t *transport) isFile(res *http.Response) bool {
 	return t.binary != nil && res.StatusCode == http.StatusOK && slices.Contains(t.binary.Types, answerType(res.Header))
 }
 
+// refusesFile says why a file cannot pass whole. One that ends with the connection looks the same when it was cut.
+func (t *transport) refusesFile(method string, res *http.Response) string {
+	switch {
+	case method == http.MethodHead || !t.isFile(res):
+		return ""
+	case res.ContentLength > t.binary.MaxBytes:
+		return answerTooLarge
+	case res.ContentLength < 0 && !slices.Contains(res.TransferEncoding, "chunked"):
+		return "answer-without-end"
+	}
+	return ""
+}
+
 // answerWithheld is the reason beside `answered` when the application gets no body.
 const answerWithheld = "answer-withheld"
 
@@ -286,9 +299,6 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 	}
 	if e := res.Header.Values("Content-Encoding"); len(e) > 1 || len(e) == 1 && !strings.EqualFold(e[0], "identity") {
 		return fail("answer-encoded")
-	}
-	if t.isFile(res) && res.ContentLength > t.binary.MaxBytes {
-		return fail(answerTooLarge)
 	}
 	outcome = Unknown
 	if t.readers != nil {
@@ -326,6 +336,10 @@ func (t *transport) answer(ctx context.Context, call *Call, res *http.Response, 
 			outcome = NotDone
 		} else if res.StatusCode/100 == 2 {
 			outcome = Done
+		}
+		if reason := t.refusesFile(call.Method, res); reason != "" {
+			res.Body.Close()
+			return nil, outcome, FailAfterSend(reason)
 		}
 		res.Body = &patient{res.Body, limit, t.timeout}
 	}
