@@ -320,6 +320,9 @@ func (g *Grant) prepare(u *Upstream) error {
 		if err := rules.prepare(); err != nil {
 			return fmt.Errorf("%s.%w", label, err)
 		}
+		if name := rules.limitsItems(); name != "" && label != "fields" {
+			return fmt.Errorf("%s.%s: maxItems is for the arrays of a JSON body", label, name)
+		}
 	}
 	if g.Daily != nil {
 		if err := g.Daily.prepare(g.Fields); err != nil {

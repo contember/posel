@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -39,8 +40,11 @@ type Rule struct {
 	Min       *json.Number      `json:"min,omitempty"`
 	Max       *json.Number      `json:"max,omitempty"`
 	MaxLength *int              `json:"maxLength,omitempty"`
-	Optional  bool              `json:"optional,omitempty"`
-	Repeat    bool              `json:"repeat,omitempty"`
+	// MaxItems limits the array that the last `[]` of the rule's name stands for, whichever fields its items have. Only
+	// JSON says where an item ends.
+	MaxItems *int `json:"maxItems,omitempty"`
+	Optional bool `json:"optional,omitempty"`
+	Repeat   bool `json:"repeat,omitempty"`
 	// EmptyArray allows `[]` and nothing else, for a field that the vendor requires and the application never fills.
 	EmptyArray bool `json:"emptyArray,omitempty"`
 
@@ -58,6 +62,9 @@ func (r *Rule) prepare() error {
 	}
 	if r.MaxLength != nil && *r.MaxLength < 1 {
 		return errors.New("maxLength must be at least 1")
+	}
+	if r.MaxItems != nil && *r.MaxItems < 1 {
+		return errors.New("maxItems must be at least 1")
 	}
 	if r.EmptyArray && (r.In != nil || r.Pattern != nil || r.Min != nil || r.Max != nil || r.MaxLength != nil) {
 		return errors.New("emptyArray leaves no value that another limit could judge")
@@ -158,8 +165,21 @@ func (rs Rules) prepare() error {
 		if err := r.prepare(); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+		if r.MaxItems != nil && !strings.Contains(name, "[]") {
+			return fmt.Errorf("%s: maxItems needs `[]` in the name, which says what array it limits", name)
+		}
 	}
 	return nil
+}
+
+// limitsItems returns the name of a rule with maxItems, or "".
+func (rs Rules) limitsItems() string {
+	for _, name := range SortedKeys(rs) {
+		if rs[name].MaxItems != nil {
+			return name
+		}
+	}
+	return ""
 }
 
 func (rs Rules) find(path string) *Rule {
@@ -216,11 +236,33 @@ func (rs Rules) check(fields []Field) string {
 		}
 	}
 	for name, r := range rs {
+		if r.MaxItems != nil && holdsMore(arrayOf(name), *r.MaxItems, fields) {
+			return arrayOf(name)
+		}
 		if !r.Optional && !strings.HasSuffix(name, ".**") && (seen[name] == 0 || missingInElement(name, fields)) {
 			return name
 		}
 	}
 	return ""
+}
+
+func arrayOf(name string) string { return name[:strings.LastIndex(name, "[]")+2] }
+
+// holdsMore says whether an array of this name has more than limit items. Every item has a field of its own, if only an
+// empty one, so the highest position tells. A name in other letters counts as this one: a wider rule may let it through.
+func holdsMore(array string, limit int, fields []Field) bool {
+	folded, level := foldCase(array), strings.Count(array, "[]")
+	for _, f := range fields {
+		item, ok := elementAt(f.At, folded, foldCase(f.Path), level)
+		if !ok {
+			continue
+		}
+		position, err := strconv.Atoi(item[strings.LastIndex(item, "[")+1 : len(item)-1])
+		if err != nil || position >= limit {
+			return true
+		}
+	}
+	return false
 }
 
 // missingInElement finds an array element without a field that every element must have.

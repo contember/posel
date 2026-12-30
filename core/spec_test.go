@@ -72,7 +72,10 @@ func TestEmptyLimitsAreRefused(t *testing.T) {
 	for rules, want := range map[string]string{
 		"fields: {}": "fields is empty", "fields:": "no value", "fields: {a: }": "no value", "fields: {a: null}": "no value",
 		"fields: {a: {in: []}}": "`in` is empty", "fields: {a: {in: }}": "no value", "fields: {a: {max: }}": "no value", "fields: {a: {maxLength: 0}}": "maxLength",
-		"fields: {a: {maxLength: -1}}": "maxLength", "query: {a: {in: []}}": "`in` is empty",
+		"fields: {'a[]': {maxItems: 0}}": "maxItems", "fields: {'a[]': {maxItems: -1}}": "maxItems", "fields: {'a[]': {maxItems: }}": "no value",
+		"fields: {a: {maxItems: 1}}": "maxItems needs", "fields: {'a.**': {maxItems: 1}}": "maxItems needs",
+		"query: {'a[]': {maxItems: 1}}": "JSON body",
+		"fields: {a: {maxLength: -1}}":  "maxLength", "query: {a: {in: []}}": "`in` is empty",
 		"fields: {a: {max: 0x10}}": "plain decimal", "fields: {a: {max: 1e3}}": "plain decimal", "fields: {a: {max: 1_000}}": "plain decimal",
 		"fields: {a: {max: 010}}": "plain decimal", "fields: {a: {max: .inf}}": "plain decimal",
 		"fields: {a: &x {max: 1}, b: *x}": "aliases", "fields: {a: {max: 1}, a: {max: 2}}": "already defined", "fields: {1: {}}": "quote it",
