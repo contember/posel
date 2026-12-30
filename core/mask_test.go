@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -74,7 +73,7 @@ func TestBrokenFileKeepsTheCredential(t *testing.T) {
 		before := strings.Repeat("\xff", 9000)
 		file := before + secret + strings.Repeat("\xfe", 14000)
 		for _, last := range []error{io.ErrUnexpectedEOF, errTooLarge, io.EOF} {
-			tail := newFileReader(nil, []string{secret}, nil).(*fileReader).tail
+			tail := newFileReader(nil, []string{secret}, nil).tail
 			for size := len(before); size <= len(file); size++ {
 				// Where the credential itself is cut, and where the part that stays back begins inside it.
 				if past := size - len(before); past > len(secret)+5 && (past < tail-5 || past > tail+len(secret)+5) {
@@ -97,37 +96,88 @@ func TestBrokenFileKeepsTheCredential(t *testing.T) {
 	}
 }
 
-// How a file is cut never depends on how much of a credential is in it.
-func TestFileReaderTellsNothingOfTheSecret(t *testing.T) {
+// What a caller gets never depends on how much of a credential it has guessed: neither the asterisks, nor where a part
+// ends, nor what is left of an answer that breaks off.
+func TestReadersTellNothingOfTheSecret(t *testing.T) {
 	const secret = "s3cr3t/key+0123456789="
-	wild := strings.Repeat("&a;", len(secret)-3)
-	long := "&#" + strings.Repeat("0", 60) + "1;"
-	for name, tail := range map[string]string{"plain": "", "with entities": wild, "with a long number": long} {
-		var deliveries []string
-		for _, guess := range []string{"s3c", "s3x", "xyz"} {
-			file := bytes.Repeat([]byte{0xff, 0}, 3000)
-			copy(file[5000:], guess+tail)
-			for _, last := range []error{io.EOF, errTooLarge} {
-				var sizes []byte
-				src := parts{file[:5003], file[5003:]}
-				r := newFileReader(&ending{&src, last}, []string{secret}, func() { t.Errorf("%s: %q was taken for the secret", name, guess) })
-				for {
-					b := make([]byte, 64<<10)
-					n, err := r.Read(b)
-					sizes = append(sizes, []byte(strings.Join([]string{strings.Repeat("i", n), "\n"}, ""))...)
-					if err != nil {
-						sizes = append(sizes, err.Error()...)
-						break
+	bounds := map[string]string{}
+	for name, tail := range map[string]string{
+		"plain":              "",
+		"line end":           "\n",
+		"unknown entities":   strings.Repeat("&a;", len(secret)-3),
+		"wrong entities":     strings.Repeat("&copy;", len(secret)-3),
+		"escaped entities":   strings.Repeat(`\u0026a;`, len(secret)-3),
+		"a long number":      "&#" + strings.Repeat("0", 60) + "1;",
+		"a cut escape":       `\u00`,
+		"a cut percent":      "%",
+		"a cut entity":       "&#4",
+		"all but the last":   "",
+		"entities before it": "",
+	} {
+		guesses := []string{"s3c", "s3x", "xyz"}
+		switch name {
+		case "all but the last":
+			guesses = []string{secret[:len(secret)-1] + "x", "x" + secret[1:], strings.Repeat("x", len(secret))}
+		case "entities before it":
+			wild := strings.Repeat("&a;", len(secret)-1)
+			guesses = []string{wild + "=", wild + "x"}
+		}
+		for reader, open := range map[string]func(io.ReadCloser, func()) io.ReadCloser{
+			"text": func(src io.ReadCloser, found func()) io.ReadCloser {
+				return newMaskReader(src, []string{secret}, found)
+			},
+			"file": func(src io.ReadCloser, found func()) io.ReadCloser {
+				return newFileReader(src, []string{secret}, found)
+			},
+		} {
+			for _, last := range []error{io.EOF, errTooLarge, io.ErrUnexpectedEOF} {
+				for i, guess := range guesses {
+					answer := strings.Repeat("0,", 5000) + "{" + guess + tail
+					got := ""
+					src := parts{[]byte(answer[:10002]), []byte(answer[10002:10003]), []byte(answer[10003:])}
+					r := open(&ending{&src, last}, func() { t.Errorf("%s: %q was taken for the secret", name, guess) })
+					for {
+						b := make([]byte, 64<<10)
+						n, err := r.Read(b)
+						if !strings.HasPrefix(answer, string(b[:n])) {
+							t.Errorf("%s, %s: %q came back as %q", reader, name, answer, b[:n])
+						}
+						answer = answer[min(n, len(answer)):]
+						got += fmt.Sprintf("%d %v\n", n, err)
+						if err != nil {
+							break
+						}
+					}
+					key := reader + name + last.Error()
+					if i == 0 {
+						bounds[key] = got
+					} else if got != bounds[key] {
+						t.Errorf("%s, %s, %v: the parts differ by the guess: %s and %s", reader, name, last, bounds[key], got)
 					}
 				}
-				deliveries = append(deliveries, string(sizes))
 			}
 		}
-		for i, got := range deliveries {
-			if got != deliveries[i%2] {
-				t.Errorf("%s: delivery %d differs by the guess", name, i)
-			}
+	}
+}
+
+// Whole lines pass at once, whatever is in them. Only the last one waits, up to what a secret can take, 4 KiB here.
+func TestTextWaitsForTheEndOfALine(t *testing.T) {
+	const secret = "s3cr3t-key"
+	long := strings.Repeat("x", 8<<10)
+	for in, want := range map[string]int{"data: s3cr\n\n": 12, "data: s3cr\n\ndata: 1": 12, "data: 1": 0, "data: 1\r": 8, long: len(long) / 2} {
+		src := parts{[]byte(in), []byte("\n")}
+		n, err := newMaskReader(&src, []string{secret}, func() {}).Read(make([]byte, 64<<10))
+		if want == 0 {
+			want = len(in) + 1
 		}
+		if err != nil || n != want {
+			t.Errorf("%.30q: %d %v, want %d", in, n, err, want)
+		}
+	}
+	// No credential, nothing to wait for.
+	src := parts{[]byte("data: 1"), []byte("\n")}
+	if n, err := newMaskReader(&src, nil, func() {}).Read(make([]byte, 99)); err != nil || n != 7 {
+		t.Errorf("%d %v", n, err)
 	}
 }
 
