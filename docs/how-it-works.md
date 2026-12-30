@@ -343,7 +343,7 @@ See `examples/service-account.yaml`.
 - `maxBytes` has no default. A file that announces more ends the call as `maybe-sent`, `answer-too-large`. One that does not announce its length and goes on after the limit breaks off, so the application's client reports an error and never a shorter file. The log has the same reason.
 - A file must say where it ends, by its length or in chunks. One that ends with the connection looks the same when it was cut, so the call ends as `maybe-sent`, `answer-without-end`.
 - A file that does not pass changes nothing for a daily limit: the vendor answered 200, so the call counts as done.
-- Posel streams a file. It holds about 100 KiB of it in memory, and 90 times the length of the longest credential on top.
+- Posel streams a file. It holds about 100 KiB of it in memory, and 92 times the length of the longest credential on top.
 - Posel looks for the credentials in the bytes in the spellings it knows from text. It never writes asterisks into a file, because nobody would know that the file is damaged. A credential in the first part withholds the body, a later one breaks the answer off, without the last bytes before it. The log says that the vendor echoed a credential.
 - In a file an HTML entity counts for the character it means, and the part that waits for more always has the same length. So where a file is cut or ends says nothing about a credential.
 - A credential of a few characters, such as a short name in `basic`, can be in a file by chance. Such a file never passes.

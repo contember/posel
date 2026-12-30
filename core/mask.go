@@ -34,7 +34,7 @@ const (
 	// longestEntity leaves room for the longest name in HTML, which has 33 characters, and for zeros before a number.
 	longestEntity = 40
 	// longestEscape is the most that one byte of a secret can take: an entity whose `&` is written as `\u0026`.
-	longestEscape = longestEntity + 5
+	longestEscape = longestEntity + 6
 )
 
 // spelled finds the secret at the start of data, whatever mix of escapes spells it, and says how much of data it takes;
@@ -73,7 +73,7 @@ func spelled(data []byte, secret string, file bool) (length int, more, over bool
 			length, cut, long := anyEntity(rest[taken:])
 			more, over = more || cut, over || long && (!file || at.data == 0)
 			if length > 0 && file {
-				name := string(rest[:taken+length])
+				name := "&" + string(rest[taken:taken+length])
 				if means := html.UnescapeString(name); means != name && strings.HasPrefix(want, means) {
 					step(taken+length, len(means))
 				}

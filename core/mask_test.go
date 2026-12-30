@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -25,7 +26,8 @@ func (*parts) Close() error { return nil }
 // Wherever the vendor's parts split a credential, no byte of it gets out, and a file without one passes whole.
 func TestFileReaderAcrossParts(t *testing.T) {
 	const secret, before, after = "s3cr3t/key+0123456789=", "\x00\xff\xfbab", "\x00\xfe tail"
-	for _, spelling := range []string{secret, "s3cr3t%2Fkey%2B0123456789%3D", "s3cr3t&#47;key&plus;0123456789&equals;", `s3cr3t\/key\u002b0123456789=`} {
+	long := func(c int) string { return fmt.Sprintf(`\u0026#%038d;`, c) }
+	for _, spelling := range []string{secret, "s3cr3t%2Fkey%2B0123456789%3D", "s3cr3t&#47;key&plus;0123456789&equals;", `s3cr3t\/key\u002b0123456789=`, `s3cr3t\u0026sol;key%26plus;0123456789=`, "s3cr3t" + long(47) + "key" + long(43) + "0123456789="} {
 		file := before + spelling + after
 		for at := 1; at < len(file); at++ {
 			for next := at; next < min(len(file), at+4); next++ {
@@ -42,6 +44,24 @@ func TestFileReaderAcrossParts(t *testing.T) {
 	for at := 1; at < len(whole); at++ {
 		src := parts{[]byte(whole[:at]), []byte(whole[at:])}
 		if got, err := io.ReadAll(newFileReader(&src, []string{secret}, func() {})); err != nil || string(got) != whole {
+			t.Fatalf("split at %d: %q %v", at, got, err)
+		}
+	}
+}
+
+// The longest spelling the mask knows does not outgrow the part that waits for more.
+func TestFileReaderHoldsTheLongestSpelling(t *testing.T) {
+	const secret = "s3cr3t-key"
+	spelling := ""
+	for _, c := range []byte(secret) {
+		spelling += fmt.Sprintf(`\u0026#%038d;`, c)
+	}
+	if len(spelling) != longestEscape*len(secret) {
+		t.Fatalf("%d bytes, the longest is %d", len(spelling), longestEscape*len(secret))
+	}
+	for at := 1; at < len(spelling); at++ {
+		src := parts{[]byte(spelling[:at]), []byte(spelling[at:])}
+		if got, err := io.ReadAll(newFileReader(&src, []string{secret}, func() {})); !errors.Is(err, errSuspect) || len(got) > 0 {
 			t.Fatalf("split at %d: %q %v", at, got, err)
 		}
 	}
