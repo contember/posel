@@ -432,7 +432,7 @@ func TestLoginEchoesInAnotherEncoding(t *testing.T) {
 	p := w.start(options{spec: strings.Replace(w.orderSpec("", ""), "    body: {module: json}\n", "    body: {module: json}\n    answerTypes: [application/xml]\n", 1)})
 	wide := func(s string) string { return strings.Join(strings.Split(s, ""), "\x00") + "\x00" }
 	latin := func(s string) string { return strings.ReplaceAll(s, "á", "\xe1") }
-	const first = `{"note":"příliš","rest":"`
+	const first = `{"note":"příliš",` + "\n"
 	for name, c := range map[string]struct {
 		kind    string
 		starts  string

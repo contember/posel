@@ -112,6 +112,9 @@ func (a *App) serve(w *recorder, r *http.Request, d *Decision) error {
 	}
 	if err := deliver(ctx, w, res); err != nil {
 		d.broken = "answer-broken"
+		if errors.Is(err, errTooLarge) {
+			d.broken = answerTooLarge
+		}
 		if ctx.Err() != nil {
 			d.broken = CutReason(ctx)
 		}
@@ -241,6 +244,6 @@ func (a *App) logCall(d *Decision, rec *recorder, f *Failure, took time.Duration
 	}
 	a.log.Info("call", fields...)
 	if d.masked {
-		a.log.Error("a vendor echoed a credential; it was masked", "upstream", d.Upstream, "call", d.CallID)
+		a.log.Error("a vendor echoed a credential; it did not get to the caller", "upstream", d.Upstream, "call", d.CallID)
 	}
 }

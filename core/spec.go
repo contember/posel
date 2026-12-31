@@ -50,8 +50,32 @@ type Upstream struct {
 	// AnswerTypes are the media types, besides JSON, whose bodies the application gets. Of any other answer it gets the
 	// status alone: an error page may spell the credential in a way that no mask knows.
 	AnswerTypes []string `json:"answerTypes,omitempty"`
+	// BinaryAnswers lets files pass as bytes. Without it every body that reaches the application is text.
+	BinaryAnswers *BinaryAnswers `json:"binaryAnswers,omitempty"`
 	// Calls bounds how many calls go out. Without it nothing does.
 	Calls *Calls `json:"calls,omitempty"`
+}
+
+// BinaryAnswers are the types of files that one vendor may answer with, and how large such a file may be.
+type BinaryAnswers struct {
+	Types    []string `json:"types"`
+	MaxBytes int64    `json:"maxBytes"`
+}
+
+// binaryTypes are the types an upstream may name as binary. The list guards against a mistake, not against a vendor:
+// nobody checks that the bytes are what the type says. A document, whose text is compressed, is not on it.
+var binaryTypes = []string{"audio/mpeg", "audio/wav", "image/jpeg", "image/png"}
+
+func (b *BinaryAnswers) check() error {
+	if len(b.Types) == 0 || b.MaxBytes < 1 {
+		return errors.New("binaryAnswers: needs types and a maxBytes above zero")
+	}
+	for _, name := range b.Types {
+		if !slices.Contains(binaryTypes, name) {
+			return fmt.Errorf("binaryAnswers: %q is not one of %s", name, strings.Join(binaryTypes, ", "))
+		}
+	}
+	return nil
 }
 
 // Grant allows one principal one operation. Everything it does not name is refused.
@@ -233,6 +257,16 @@ func (u *Upstream) check() error {
 	for _, name := range u.AnswerTypes {
 		if !mediaType.MatchString(name) {
 			return fmt.Errorf("answerTypes: %q is not a media type such as application/xml", name)
+		}
+	}
+	if u.BinaryAnswers != nil {
+		if err := u.BinaryAnswers.check(); err != nil {
+			return err
+		}
+		for _, name := range u.BinaryAnswers.Types {
+			if slices.Contains(u.AnswerTypes, name) {
+				return fmt.Errorf("binaryAnswers: %q is in answerTypes as well", name)
+			}
 		}
 	}
 	return nil
